@@ -1,0 +1,6 @@
+{
+  "name": "SOC Phishing & BEC Triage Copilot",
+  "description": "Tier-2 cybersecurity operations copilot for phishing, quishing, and Business Email Compromise triage with Gemini Search Grounding, strict IoC defanging, and live SIEM hunt query generation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
