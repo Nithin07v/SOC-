@@ -244,6 +244,7 @@ export function buildStixBundle(report: TriageReport): Record<string, unknown> {
     x_mitre_attack: report.mitreAttack,
     x_recommended_action: report.recommendedAction,
     x_auth_forensics: report.authForensics,
+    x_remediation_playbook: report.remediationPlaybook ?? [],
     x_siem_queries: report.siemQueries,
     x_prompt_injection_detected: report.promptInjectionDetected,
   };

@@ -8,12 +8,14 @@ import {
   Download,
   Globe,
   HelpCircle,
+  Lock,
   MailCheck,
   MessageSquareText,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
   ShieldX,
+  Terminal,
   XCircle,
 } from 'lucide-react';
 import { SAMPLE_EMAIL_PRESETS } from '../data/sampleEmails';
@@ -29,12 +31,18 @@ import {
   defangIoCValue,
   defangNarrativeText,
 } from '../utils/defang';
+import { RemediationPlaybookCard } from './RemediationPlaybookCard';
 import { SiemQueriesCard } from './SiemQueriesCard';
 
 interface TriageReportPanelProps {
   report: TriageReport | null;
   isAnalyzing: boolean;
   error: string | null;
+  dailyQuotaExhausted: boolean;
+  cooldownRemaining: number;
+  canViewSiem: boolean;
+  canViewCommands: boolean;
+  canExportStix: boolean;
   onRetry: () => void;
   onSelectSample: (preset: SampleEmailPreset) => void;
 }
@@ -123,6 +131,11 @@ export function TriageReportPanel({
   report,
   isAnalyzing,
   error,
+  dailyQuotaExhausted,
+  cooldownRemaining,
+  canViewSiem,
+  canViewCommands,
+  canExportStix,
   onRetry,
   onSelectSample,
 }: TriageReportPanelProps) {
@@ -211,10 +224,15 @@ export function TriageReportPanel({
               <button
                 type="button"
                 onClick={onRetry}
-                className="inline-flex h-9 items-center gap-2 rounded-full bg-[#06B6D4] px-4 text-xs font-bold text-[#0B0F19] transition-colors hover:bg-cyan-400 cursor-pointer"
+                disabled={isAnalyzing || cooldownRemaining > 0}
+                className="inline-flex h-9 items-center gap-2 rounded-full bg-[#06B6D4] px-4 text-xs font-bold text-[#0B0F19] transition-colors hover:bg-cyan-400 disabled:cursor-not-allowed disabled:bg-[#1F2937] disabled:text-slate-400 cursor-pointer"
               >
                 <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Retry Analysis</span>
+                <span>
+                  {cooldownRemaining > 0
+                    ? `Retry in ${cooldownRemaining}s`
+                    : 'Retry Analysis'}
+                </span>
               </button>
             </div>
           </div>
@@ -376,6 +394,22 @@ export function TriageReportPanel({
               <span aria-hidden="true">·</span>
               <span className="font-mono tabular-nums">
                 Analyzed {new Date(report.analyzedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span
+                className={
+                  report.analysisMode === 'LOCAL_FALLBACK'
+                    ? 'font-medium text-amber-300'
+                    : report.analysisMode === 'GEMINI_CACHED'
+                      ? 'font-medium text-cyan-300'
+                      : 'text-slate-400'
+                }
+              >
+                {report.analysisMode === 'LOCAL_FALLBACK'
+                  ? 'Local Rule-Based Engine (0 API calls)'
+                  : report.analysisMode === 'GEMINI_CACHED'
+                    ? 'Cached Gemini Result (0 API calls)'
+                    : 'Gemini AI + Search Grounding'}
               </span>
             </div>
           </div>
@@ -642,14 +676,21 @@ export function TriageReportPanel({
               )}
             </button>
 
-            <button
-              type="button"
-              onClick={handleExportStix}
-              className="inline-flex h-8 items-center gap-1.5 rounded-full border border-cyan-500/40 bg-cyan-500/10 px-3.5 text-xs font-semibold text-cyan-300 transition-colors hover:bg-cyan-500/20 whitespace-nowrap cursor-pointer"
-            >
-              <Download className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Export STIX / JSON</span>
-            </button>
+            {canExportStix ? (
+              <button
+                type="button"
+                onClick={handleExportStix}
+                className="inline-flex h-8 items-center gap-1.5 rounded-full border border-cyan-500/40 bg-cyan-500/10 px-3.5 text-xs font-semibold text-cyan-300 transition-colors hover:bg-cyan-500/20 whitespace-nowrap cursor-pointer"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Export STIX / JSON</span>
+              </button>
+            ) : (
+              <span className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[#1F2937] bg-[#0B0F19] px-3 text-xs font-medium text-slate-400 whitespace-nowrap">
+                <Lock className="h-3 w-3 text-amber-400" aria-hidden="true" />
+                <span>STIX Export · Tier-2+</span>
+              </span>
+            )}
           </div>
         </div>
 
@@ -725,8 +766,44 @@ export function TriageReportPanel({
         )}
       </section>
 
-      {/* 5. Cross-Platform SIEM Threat Hunt Queries */}
-      <SiemQueriesCard queries={report.siemQueries} />
+      {/* 5. Remediation & Eradication Playbook */}
+      {report.remediationPlaybook && report.remediationPlaybook.length > 0 && (
+        <RemediationPlaybookCard
+          reportId={report.id}
+          steps={report.remediationPlaybook}
+          canViewCommands={canViewCommands}
+        />
+      )}
+
+      {/* 6. Cross-Platform SIEM Threat Hunt Queries */}
+      {canViewSiem ? (
+        <SiemQueriesCard queries={report.siemQueries} />
+      ) : (
+        <section
+          aria-label="SIEM Threat Hunt Queries Restricted"
+          className="rounded-xl border border-[#1F2937] bg-[#111827] p-5"
+        >
+          <div className="flex items-start gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-amber-500/30 bg-amber-500/10 text-amber-400">
+              <Terminal className="h-4 w-4" aria-hidden="true" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-semibold text-slate-100">
+                  Cross-Platform SIEM Threat Hunt Queries
+                </h3>
+                <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/10 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
+                  <Lock className="h-3 w-3" aria-hidden="true" />
+                  <span>Tier-2 Responder Required</span>
+                </span>
+              </div>
+              <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                Live-ready Splunk SPL, Microsoft Sentinel KQL, and Wazuh hunt queries contain non-defanged infrastructure indicators and are withheld by the server under the Principle of Least Privilege. Request Tier-2 Responder elevation from your SOC Administrator to unlock threat-hunt queries.
+              </p>
+            </div>
+          </div>
+        </section>
+      )}
 
       {/* 6. One-Click Employee Response Draft */}
       <section

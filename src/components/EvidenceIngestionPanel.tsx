@@ -20,7 +20,9 @@ import {
   X,
 } from 'lucide-react';
 import type { OrganizationContext, ScreenshotPayload } from '../types/triage';
+import { defangNarrativeText } from '../utils/defang';
 import { parseEmlFileContent } from '../utils/emlParser';
+import type { LocalPreExtractionSummary } from '../utils/localForensics';
 
 interface EvidenceIngestionPanelProps {
   headers: string;
@@ -28,8 +30,12 @@ interface EvidenceIngestionPanelProps {
   fileName: string;
   screenshot: ScreenshotPayload | null;
   orgContext: OrganizationContext;
+  localPreExtraction: LocalPreExtractionSummary | null;
   isAnalyzing: boolean;
   progressStepIndex: number;
+  dailyQuotaExhausted: boolean;
+  cooldownRemaining: number;
+  dedupNotice: string | null;
   onHeadersChange: (value: string) => void;
   onBodyChange: (value: string) => void;
   onFileNameChange: (value: string) => void;
@@ -67,8 +73,12 @@ export function EvidenceIngestionPanel({
   fileName,
   screenshot,
   orgContext,
+  localPreExtraction,
   isAnalyzing,
   progressStepIndex,
+  dailyQuotaExhausted,
+  cooldownRemaining,
+  dedupNotice,
   onHeadersChange,
   onBodyChange,
   onFileNameChange,
@@ -494,7 +504,45 @@ export function EvidenceIngestionPanel({
           )}
         </div>
 
-        {/* Inline Upload Feedback */}
+        {/* Instant Local Pre-Extraction Summary (Zero Gemini API calls) */}
+        {localPreExtraction && (
+          <div className="mt-4 rounded-lg border border-[#1F2937] bg-[#0B0F19] px-3.5 py-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-slate-200">
+                Local Pre-Extraction (0 API calls)
+              </span>
+              <span className="font-mono text-[11px] tabular-nums text-slate-400">
+                SPF:{localPreExtraction.spf} · DKIM:{localPreExtraction.dkim} · DMARC:{localPreExtraction.dmarc}
+              </span>
+            </div>
+            <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[11px] tabular-nums text-slate-400">
+              <span>{localPreExtraction.rawUrls.length} URLs</span>
+              <span aria-hidden="true">·</span>
+              <span>{localPreExtraction.rawDomains.length} Domains</span>
+              <span aria-hidden="true">·</span>
+              <span>{localPreExtraction.rawIps.length} IPs</span>
+              {localPreExtraction.thirdPartyEspDetected && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-sans text-cyan-400">
+                    ESP: {defangNarrativeText(localPreExtraction.thirdPartyEspDetected)}
+                  </span>
+                </>
+              )}
+            </div>
+            {localPreExtraction.ruleHits.length > 0 && (
+              <p className="mt-1.5 text-[11px] leading-relaxed text-amber-300">
+                Local rule signals:{' '}
+                {localPreExtraction.ruleHits
+                  .slice(0, 2)
+                  .map((hit) => defangNarrativeText(hit))
+                  .join(' · ')}
+              </p>
+            )}
+          </div>
+        )}
+
+        {/* Inline Upload, Dedup & Quota Feedback */}
         {uploadError && (
           <div
             role="alert"
@@ -521,6 +569,16 @@ export function EvidenceIngestionPanel({
               <>
                 <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
                 <span>Running Tier-2 Triage Analysis...</span>
+              </>
+            ) : dailyQuotaExhausted ? (
+              <>
+                <Play className="h-4 w-4 fill-current" aria-hidden="true" />
+                <span>Run Local Rule-Based Triage (Daily AI Quota Exhausted)</span>
+              </>
+            ) : cooldownRemaining > 0 ? (
+              <>
+                <Play className="h-4 w-4 fill-current" aria-hidden="true" />
+                <span>Run Local Triage (AI Cooldown: {cooldownRemaining}s)</span>
               </>
             ) : (
               <>

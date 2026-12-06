@@ -1,11 +1,12 @@
 import { useState } from 'react';
-import { Building2, Plus, RotateCcw, X } from 'lucide-react';
+import { Building2, Lock, Plus, RotateCcw, X } from 'lucide-react';
 import { DEFAULT_ORGANIZATION_CONTEXT } from '../data/sampleEmails';
 import type { DepartmentOption, OrganizationContext } from '../types/triage';
 
 interface OrganizationContextDrawerProps {
   isOpen: boolean;
   context: OrganizationContext;
+  canEditOrgPolicy: boolean;
   onChange: (next: OrganizationContext) => void;
   onClose: () => void;
 }
@@ -23,6 +24,7 @@ const DEPARTMENTS: DepartmentOption[] = [
 export function OrganizationContextDrawer({
   isOpen,
   context,
+  canEditOrgPolicy,
   onChange,
   onClose,
 }: OrganizationContextDrawerProps) {
@@ -32,6 +34,7 @@ export function OrganizationContextDrawer({
   if (!isOpen) return null;
 
   const handleAddVip = () => {
+    if (!canEditOrgPolicy) return;
     const trimmedName = newVipName.trim();
     const trimmedTitle = newVipTitle.trim();
     if (!trimmedName) return;
@@ -52,6 +55,7 @@ export function OrganizationContextDrawer({
   };
 
   const handleRemoveVip = (id: string) => {
+    if (!canEditOrgPolicy) return;
     onChange({
       ...context,
       vipExecutives: context.vipExecutives.filter((v) => v.id !== id),
@@ -68,9 +72,17 @@ export function OrganizationContextDrawer({
           <div className="flex items-center gap-2.5">
             <Building2 className="h-4 w-4 text-cyan-400" aria-hidden="true" />
             <div>
-              <h2 className="text-sm font-semibold text-slate-100">
-                Organization Context
-              </h2>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-semibold text-slate-100">
+                  Organization Context
+                </h2>
+                {!canEditOrgPolicy && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-[#1F2937] bg-[#111827] px-2.5 py-0.5 font-mono text-[10px] font-semibold text-slate-400">
+                    <Lock className="h-3 w-3 text-amber-400" aria-hidden="true" />
+                    <span>Read-only · SOC Admin required to edit policy</span>
+                  </span>
+                )}
+              </div>
               <p className="text-xs text-slate-400">
                 Used to detect lookalike domains, executive display-name spoofing, and department-targeted BEC lures.
               </p>
@@ -78,14 +90,16 @@ export function OrganizationContextDrawer({
           </div>
 
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => onChange(DEFAULT_ORGANIZATION_CONTEXT)}
-              className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[#1F2937] bg-[#111827] px-3 text-xs font-medium text-slate-300 transition-colors hover:border-slate-600 hover:text-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#06B6D4] whitespace-nowrap cursor-pointer"
-            >
-              <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Reset AcmeCorp Defaults</span>
-            </button>
+            {canEditOrgPolicy && (
+              <button
+                type="button"
+                onClick={() => onChange(DEFAULT_ORGANIZATION_CONTEXT)}
+                className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[#1F2937] bg-[#111827] px-3 text-xs font-medium text-slate-300 transition-colors hover:border-slate-600 hover:text-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#06B6D4] whitespace-nowrap cursor-pointer"
+              >
+                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Reset AcmeCorp Defaults</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={onClose}
@@ -111,11 +125,13 @@ export function OrganizationContextDrawer({
                 id="org-company-domain"
                 type="text"
                 value={context.companyDomain}
-                onChange={(e) =>
-                  onChange({ ...context, companyDomain: e.target.value })
-                }
+                disabled={!canEditOrgPolicy}
+                onChange={(e) => {
+                  if (!canEditOrgPolicy) return;
+                  onChange({ ...context, companyDomain: e.target.value });
+                }}
                 placeholder="e.g. acmecorp.com"
-                className="w-full rounded-lg border border-[#1F2937] bg-[#111827] px-3 py-2 font-mono text-sm text-slate-100 placeholder:text-slate-500 focus:border-[#06B6D4] focus:outline-none focus:ring-1 focus:ring-[#06B6D4]"
+                className="w-full rounded-lg border border-[#1F2937] bg-[#111827] px-3 py-2 font-mono text-sm text-slate-100 placeholder:text-slate-500 focus:border-[#06B6D4] focus:outline-none focus:ring-1 focus:ring-[#06B6D4] disabled:cursor-not-allowed disabled:opacity-65"
               />
             </div>
 
@@ -171,57 +187,61 @@ export function OrganizationContextDrawer({
                       ·
                     </span>
                     <span className="text-slate-400">{vip.title}</span>
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveVip(vip.id)}
-                      aria-label={`Remove ${vip.name}`}
-                      className="ml-1 rounded p-0.5 text-slate-500 hover:bg-[#1F2937] hover:text-red-400 transition-colors cursor-pointer"
-                    >
-                      <X className="h-3 w-3" aria-hidden="true" />
-                    </button>
+                    {canEditOrgPolicy && (
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveVip(vip.id)}
+                        aria-label={`Remove ${vip.name}`}
+                        className="ml-1 rounded p-0.5 text-slate-500 hover:bg-[#1F2937] hover:text-red-400 transition-colors cursor-pointer"
+                      >
+                        <X className="h-3 w-3" aria-hidden="true" />
+                      </button>
+                    )}
                   </div>
                 ))}
               </div>
 
-              <div className="flex flex-col gap-2 sm:flex-row">
-                <input
-                  type="text"
-                  value={newVipName}
-                  onChange={(e) => setNewVipName(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      handleAddVip();
-                    }
-                  }}
-                  placeholder="Executive full name"
-                  aria-label="New VIP executive name"
-                  className="flex-1 rounded-lg border border-[#1F2937] bg-[#111827] px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-[#06B6D4] focus:outline-none focus:ring-1 focus:ring-[#06B6D4]"
-                />
-                <input
-                  type="text"
-                  value={newVipTitle}
-                  onChange={(e) => setNewVipTitle(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      handleAddVip();
-                    }
-                  }}
-                  placeholder="Title (e.g. VP of Finance)"
-                  aria-label="New VIP executive title"
-                  className="flex-1 rounded-lg border border-[#1F2937] bg-[#111827] px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-[#06B6D4] focus:outline-none focus:ring-1 focus:ring-[#06B6D4]"
-                />
-                <button
-                  type="button"
-                  onClick={handleAddVip}
-                  disabled={!newVipName.trim()}
-                  className="inline-flex h-8 items-center justify-center gap-1.5 rounded-full border border-cyan-500/40 bg-cyan-500/10 px-4 text-xs font-semibold text-cyan-300 transition-colors hover:bg-cyan-500/20 disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Add VIP</span>
-                </button>
-              </div>
+              {canEditOrgPolicy && (
+                <div className="flex flex-col gap-2 sm:flex-row">
+                  <input
+                    type="text"
+                    value={newVipName}
+                    onChange={(e) => setNewVipName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleAddVip();
+                      }
+                    }}
+                    placeholder="Executive full name"
+                    aria-label="New VIP executive name"
+                    className="flex-1 rounded-lg border border-[#1F2937] bg-[#111827] px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-[#06B6D4] focus:outline-none focus:ring-1 focus:ring-[#06B6D4]"
+                  />
+                  <input
+                    type="text"
+                    value={newVipTitle}
+                    onChange={(e) => setNewVipTitle(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleAddVip();
+                      }
+                    }}
+                    placeholder="Title (e.g. VP of Finance)"
+                    aria-label="New VIP executive title"
+                    className="flex-1 rounded-lg border border-[#1F2937] bg-[#111827] px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-[#06B6D4] focus:outline-none focus:ring-1 focus:ring-[#06B6D4]"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAddVip}
+                    disabled={!newVipName.trim()}
+                    className="inline-flex h-8 items-center justify-center gap-1.5 rounded-full border border-cyan-500/40 bg-cyan-500/10 px-4 text-xs font-semibold text-cyan-300 transition-colors hover:bg-cyan-500/20 disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Add VIP</span>
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         </div>

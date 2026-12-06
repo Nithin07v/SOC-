@@ -81,6 +81,36 @@ export interface GroundingSource {
   domain: string;
 }
 
+export type AnalysisMode = 'GEMINI_AI' | 'GEMINI_CACHED' | 'LOCAL_FALLBACK';
+
+export type QuotaExhaustedReason =
+  | 'NONE'
+  | 'PER_MINUTE'
+  | 'TOKENS_PER_MINUTE'
+  | 'DAILY'
+  | 'UPSTREAM_ERROR';
+
+export interface QuotaSnapshot {
+  rpmUsed: number;
+  rpmLimit: number;
+  rpdUsed: number;
+  rpdLimit: number;
+  tpmUsed: number;
+  tpmLimit: number;
+  dailyExhausted: boolean;
+  cooldownSeconds: number;
+}
+
+export type RemediationPhase = 'CONTAIN' | 'ERADICATE' | 'RECOVER' | 'HARDEN';
+
+export interface RemediationStep {
+  phase: RemediationPhase;
+  title: string;
+  action: string;
+  owner: string;
+  commandOrRule?: string;
+}
+
 export interface TriageReport {
   id: string;
   analyzedAt: string;
@@ -94,10 +124,15 @@ export interface TriageReport {
   executiveRationale: string[];
   authForensics: AuthForensics;
   iocs: ExtractedIoC[];
+  remediationPlaybook?: RemediationStep[];
   siemQueries: SiemQueries;
   employeeResponseDraft: EmployeeResponseDraft;
   groundingSources: GroundingSource[];
   groundingSummary: string;
+  analysisMode?: AnalysisMode;
+  quotaExhausted?: QuotaExhaustedReason;
+  quotaMessage?: string;
+  retryAfterSeconds?: number;
 }
 
 export interface TriageHistoryItem {

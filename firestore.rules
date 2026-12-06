@@ -1,0 +1,10 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // All SOC cases, evidence, RBAC roles, and audit logs remain in the Express backend store.
+    // Direct client access to Firestore is strictly denied by default.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
