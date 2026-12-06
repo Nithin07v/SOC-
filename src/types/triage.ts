@@ -109,6 +109,10 @@ export interface RemediationStep {
   action: string;
   owner: string;
   commandOrRule?: string;
+  simulationCommand?: string;
+  requiresAnalystReview?: boolean;
+  supportsWhatIf?: boolean;
+  validationNotice?: string;
 }
 
 export interface TriageReport {

@@ -125,10 +125,14 @@ function parseHeadersMap(rawHeaders: string): {
 
 function extractEmailAddress(headerVal: string): string {
   if (!headerVal) return '';
-  const angleMatch = headerVal.match(/<([^<>\s]+@[^<>\s]+)>/);
+  const angleMatch = headerVal.match(
+    /<([a-zA-Z0-9._+-]{1,64}@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})>/
+  );
   if (angleMatch?.[1]) return angleMatch[1].trim().toLowerCase();
-  const bareMatch = headerVal.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
-  return bareMatch ? bareMatch[0].trim().toLowerCase() : '';
+  const bareMatch = headerVal.match(
+    /\b([a-zA-Z0-9._+-]{1,64}@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\b/
+  );
+  return bareMatch?.[1] ? bareMatch[1].trim().toLowerCase() : '';
 }
 
 function extractDomainFromEmail(email: string): string {
@@ -852,10 +856,9 @@ export function buildRuleBasedFallbackReport(params: {
       phase: 'CONTAIN',
       title: 'Purge Malicious Email Across All Tenant Mailboxes',
       action: defangNarrativeText(
-        `Search and soft-delete all delivered copies matching sender ${fromEmail || 'unknown'} or subject "${safeSubjectTerm}" across ${orgContext.companyDomain} mailboxes to stop additional employees from clicking.`
+        `Preview and soft-delete all delivered copies matching sender ${fromEmail || 'unknown'} or subject "${safeSubjectTerm}" across ${orgContext.companyDomain} mailboxes to stop additional employees from clicking.`
       ),
       owner: 'Messaging / SOC Tier-2',
-      commandOrRule: `New-ComplianceSearch -Name "PhishPurge_$(Get-Date -Format yyyyMMdd)" -ExchangeLocation All -ContentMatchQuery '(Subject:"${safeSubjectTerm}"${fromEmail ? ` OR From:"${fromEmail}"` : ''})'\nStart-ComplianceSearch -Identity "PhishPurge_$(Get-Date -Format yyyyMMdd)"\n# After completion:\nNew-ComplianceSearchAction -SearchName "PhishPurge_$(Get-Date -Format yyyyMMdd)" -Purge -PurgeType SoftDelete`,
     });
 
     remediationPlaybook.push({
@@ -865,10 +868,6 @@ export function buildRuleBasedFallbackReport(params: {
         `Add ${primaryBlockDomains.length > 0 ? primaryBlockDomains.join(', ') : 'the malicious sender domain'}${pre.originatingIp ? ` and relay IP ${pre.originatingIp}` : ''} to your Email Gateway Tenant Block List, Web Proxy/DNS sinkhole, and EDR network indicators.`
       ),
       owner: 'SOC Tier-2 / Network Sec',
-      commandOrRule:
-        primaryBlockDomains.length > 0
-          ? `New-TenantAllowBlockListItems -ListType Sender -Block -Entries ${primaryBlockDomains.map((d) => `"${d}"`).join(',')} -Notes "Confirmed phishing campaign (${mitreAttack.techniqueId})"`
-          : undefined,
     });
 
     remediationPlaybook.push({
@@ -878,7 +877,6 @@ export function buildRuleBasedFallbackReport(params: {
         `Identify every user who clicked embedded links via the SIEM Web/UrlInfo hunt query. Immediately revoke active SSO/M365 refresh tokens, force password + MFA re-enrollment, and inspect Exchange inbox forwarding rules for attacker persistence.`
       ),
       owner: 'IAM / Incident Response',
-      commandOrRule: `# Replace <user@domain> with impacted employee UPN\nRevoke-MgUserSignInSession -UserId "<impacted_user@${orgContext.companyDomain}>"\nGet-InboxRule -Mailbox "<impacted_user@${orgContext.companyDomain}>" | Where-Object { $_.ForwardTo -or $_.RedirectTo -or $_.DeleteMessage }`,
     });
 
     remediationPlaybook.push({
@@ -902,9 +900,6 @@ export function buildRuleBasedFallbackReport(params: {
         `Quarantine all copies from ${fromEmail || 'the impersonating sender'}${replyToEmail && replyToEmail !== fromEmail ? ` (Reply-To: ${replyToEmail})` : ''} across the ${orgContext.targetDepartment} department and immediately confirm no gift cards, wire transfers, or payroll changes were executed.`
       ),
       owner: 'SOC Tier-2 / Finance Ops',
-      commandOrRule: fromEmail
-        ? `New-TenantAllowBlockListItems -ListType Sender -Block -Entries "${fromEmail}"${replyToEmail && replyToEmail !== fromEmail ? `,"${replyToEmail}"` : ''} -Notes "BEC VIP impersonation (${pre.vipImpersonated || orgContext.targetDepartment})"`
-        : undefined,
     });
 
     remediationPlaybook.push({

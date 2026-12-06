@@ -69,6 +69,7 @@ export interface AuthStatusResponse {
   needsAdminBootstrap: boolean;
   envAdminConfigured: boolean;
   firebaseProjectId: string;
+  firebaseConfigError?: string;
 }
 
 export interface AuthProfileResponse {

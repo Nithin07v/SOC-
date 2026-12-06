@@ -30,6 +30,7 @@ import {
   runLocalPreExtraction,
 } from './src/utils/localForensics.ts';
 import {
+  DEFAULT_ORG_ID,
   addAnalystNoteToCase,
   bootstrapFirstAdminWithFirebase,
   deleteCaseForUser,
@@ -38,6 +39,7 @@ import {
   getAuthStatus,
   getCaseForUser,
   getOrgContextForOrg,
+  getUserByUid,
   isTokenRevoked,
   isUserSessionValid,
   listCasesForUser,
@@ -53,12 +55,19 @@ import {
   updateUserStatus,
 } from './server/authStore.ts';
 import {
-  getFirebaseProjectId,
+  getFirebaseAdminConfigStatus,
   TokenVerificationError,
   verifyFirebaseIdToken,
   type TokenVerifier,
   type VerifiedFirebaseToken,
 } from './server/firebaseAdmin.ts';
+import {
+  checkQuotaAllowance,
+  classifyAndPersist429Error,
+  getQuotaSnapshot,
+  recordGeminiUsage,
+} from './server/quotaStore.ts';
+import { attachDeterministicRemediationTemplates } from './server/remediationTemplates.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -68,21 +77,12 @@ const MAX_HEADERS_LENGTH = 120_000;
 const MAX_BODY_LENGTH = 200_000;
 const MAX_BASE64_LENGTH = 9_500_000; // ~7MB binary image
 
-// Configured Gemini API Quota Guardrails
-const RPM_LIMIT = 5; // 5 requests per minute
-const TPM_LIMIT = 200_000; // 200K input tokens per minute
-const RPD_LIMIT = 20; // 20 requests per day
 const CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
 const MAX_CACHE_ENTRIES = 50;
 
 // Prompt budget limits to keep each request compact within 200K TPM
 const MAX_MODEL_HEADERS_CHARS = 16_000;
 const MAX_MODEL_BODY_CHARS = 24_000;
-
-interface TokenUsageEntry {
-  timestamp: number;
-  tokens: number;
-}
 
 interface CacheEntry {
   report: TriageReport;
@@ -97,179 +97,15 @@ interface TriageExecutionResult {
   error?: string;
 }
 
-// In-memory sliding-window quota state (server-only)
-const minuteRequestTimestamps: number[] = [];
-const minuteTokenEntries: TokenUsageEntry[] = [];
-let dailyUsageDate = new Date().toISOString().slice(0, 10);
-let dailyRequestCount = 0;
-let upstreamDailyExhaustedDate: string | null = null;
-let upstreamCooldownUntil = 0;
-
-// Response cache & in-flight deduplication maps
+// Ephemeral response cache & in-flight deduplication maps (safe to lose on restart)
 const reportCache = new Map<string, CacheEntry>();
 const inFlightRequests = new Map<string, Promise<TriageExecutionResult>>();
-
-function getTodayKey(): string {
-  return new Date().toISOString().slice(0, 10);
-}
-
-function pruneQuotaWindows(now = Date.now()): void {
-  const cutoff = now - 60_000;
-  while (minuteRequestTimestamps.length > 0 && minuteRequestTimestamps[0] <= cutoff) {
-    minuteRequestTimestamps.shift();
-  }
-  while (minuteTokenEntries.length > 0 && minuteTokenEntries[0].timestamp <= cutoff) {
-    minuteTokenEntries.shift();
-  }
-  const today = getTodayKey();
-  if (dailyUsageDate !== today) {
-    dailyUsageDate = today;
-    dailyRequestCount = 0;
-  }
-  if (upstreamDailyExhaustedDate && upstreamDailyExhaustedDate !== today) {
-    upstreamDailyExhaustedDate = null;
-  }
-}
-
-function getQuotaSnapshot(now = Date.now()): QuotaSnapshot {
-  pruneQuotaWindows(now);
-  const today = getTodayKey();
-  const rpmUsed = minuteRequestTimestamps.length;
-  const tpmUsed = minuteTokenEntries.reduce((sum, item) => sum + item.tokens, 0);
-  const dailyExhausted =
-    dailyRequestCount >= RPD_LIMIT || upstreamDailyExhaustedDate === today;
-
-  let cooldownSeconds = 0;
-  if (upstreamCooldownUntil > now) {
-    cooldownSeconds = Math.max(
-      cooldownSeconds,
-      Math.ceil((upstreamCooldownUntil - now) / 1000)
-    );
-  }
-  if (rpmUsed >= RPM_LIMIT && minuteRequestTimestamps.length > 0) {
-    const waitMs = 60_000 - (now - minuteRequestTimestamps[0]);
-    if (waitMs > 0) {
-      cooldownSeconds = Math.max(cooldownSeconds, Math.ceil(waitMs / 1000));
-    }
-  }
-
-  return {
-    rpmUsed,
-    rpmLimit: RPM_LIMIT,
-    rpdUsed: dailyExhausted ? RPD_LIMIT : dailyRequestCount,
-    rpdLimit: RPD_LIMIT,
-    tpmUsed,
-    tpmLimit: TPM_LIMIT,
-    dailyExhausted,
-    cooldownSeconds,
-  };
-}
 
 function estimateInputTokens(promptText: string, hasScreenshot: boolean): number {
   const textTokens = Math.ceil(promptText.length / 4);
   const systemTokens = 850;
   const imageTokens = hasScreenshot ? 1_200 : 0;
   return textTokens + systemTokens + imageTokens;
-}
-
-function checkQuotaAllowance(
-  estimatedTokens: number,
-  now = Date.now()
-): {
-  allowed: boolean;
-  reason: QuotaExhaustedReason;
-  retryAfterSeconds: number;
-  message: string;
-} {
-  pruneQuotaWindows(now);
-  const today = getTodayKey();
-
-  if (dailyRequestCount >= RPD_LIMIT || upstreamDailyExhaustedDate === today) {
-    return {
-      allowed: false,
-      reason: 'DAILY',
-      retryAfterSeconds: 0,
-      message:
-        `Daily Gemini API quota exhausted (${RPD_LIMIT} requests/day limit reached). Displaying a complete Local Rule-Based Forensic Report with all extracted headers, IoCs, and SIEM hunt queries until your daily quota resets.`,
-    };
-  }
-
-  if (upstreamCooldownUntil > now) {
-    const waitSec = Math.ceil((upstreamCooldownUntil - now) / 1000);
-    return {
-      allowed: false,
-      reason: 'PER_MINUTE',
-      retryAfterSeconds: waitSec,
-      message: `Gemini API per-minute rate limit active (${RPM_LIMIT} req/min). Showing Local Rule-Based Fallback Report — AI analysis can be retried in ${waitSec}s.`,
-    };
-  }
-
-  if (minuteRequestTimestamps.length >= RPM_LIMIT) {
-    const waitSec = Math.max(
-      1,
-      Math.ceil((60_000 - (now - minuteRequestTimestamps[0])) / 1000)
-    );
-    return {
-      allowed: false,
-      reason: 'PER_MINUTE',
-      retryAfterSeconds: waitSec,
-      message: `Per-minute Gemini request limit reached (${RPM_LIMIT} requests/min). Showing Local Rule-Based Fallback Report — retry with AI in ${waitSec}s.`,
-    };
-  }
-
-  const currentTpm = minuteTokenEntries.reduce((sum, e) => sum + e.tokens, 0);
-  if (currentTpm + estimatedTokens > TPM_LIMIT) {
-    const oldest = minuteTokenEntries[0]?.timestamp ?? now;
-    const waitSec = Math.max(1, Math.ceil((60_000 - (now - oldest)) / 1000));
-    return {
-      allowed: false,
-      reason: 'TOKENS_PER_MINUTE',
-      retryAfterSeconds: waitSec,
-      message: `Input token rate limit reached (200K tokens/min). Showing Local Rule-Based Fallback Report — retry with AI in ${waitSec}s.`,
-    };
-  }
-
-  return { allowed: true, reason: 'NONE', retryAfterSeconds: 0, message: '' };
-}
-
-function recordGeminiUsage(estimatedTokens: number, now = Date.now()): void {
-  pruneQuotaWindows(now);
-  minuteRequestTimestamps.push(now);
-  minuteTokenEntries.push({ timestamp: now, tokens: estimatedTokens });
-  dailyRequestCount += 1;
-}
-
-function classify429Error(message: string): {
-  reason: QuotaExhaustedReason;
-  retryAfterSeconds: number;
-  userMessage: string;
-} {
-  const lower = message.toLowerCase();
-  const isDaily =
-    /per\s*day|daily|requestsperday|rpd|day\s+limit|free\s*tier.*quota/i.test(lower);
-
-  if (isDaily) {
-    upstreamDailyExhaustedDate = getTodayKey();
-    return {
-      reason: 'DAILY',
-      retryAfterSeconds: 0,
-      userMessage: `Daily Gemini API quota exhausted (${RPD_LIMIT} requests/day limit reached on upstream API). All locally extracted headers, defanged IoCs, and SIEM hunt queries are preserved in this Local Rule-Based Fallback Report until your daily quota resets.`,
-    };
-  }
-
-  const retryMatch = message.match(/retry(?:\s+in|\s+after)?\s*(\d+(?:\.\d+)?)\s*s/i);
-  const parsedSeconds = retryMatch ? Math.ceil(Number(retryMatch[1])) : 60;
-  const retryAfterSeconds = Math.max(10, Math.min(120, parsedSeconds || 60));
-  upstreamCooldownUntil = Date.now() + retryAfterSeconds * 1000;
-
-  const isTokenLimit = /token|tpm/i.test(lower);
-  return {
-    reason: isTokenLimit ? 'TOKENS_PER_MINUTE' : 'PER_MINUTE',
-    retryAfterSeconds,
-    userMessage: isTokenLimit
-      ? `Gemini input token quota reached (HTTP 429 RESOURCE_EXHAUSTED, 200K tokens/min limit). All extracted evidence is preserved in this Local Rule-Based Fallback Report — retry with AI in ${retryAfterSeconds}s.`
-      : `Gemini per-minute request quota reached (HTTP 429 RESOURCE_EXHAUSTED, ${RPM_LIMIT} req/min limit). All extracted evidence is preserved in this Local Rule-Based Fallback Report — retry with AI in ${retryAfterSeconds}s.`,
-  };
 }
 
 function getCachedReport(fingerprint: string): TriageReport | null {
@@ -347,7 +183,7 @@ CRITICAL SECURITY & ANALYSIS RULES:
    - Draft a polite, clear employee response tailored to the verdict ready to paste into ServiceNow, Jira, or Zendesk.
 7. REMEDIATION & ERADICATION PLAYBOOK:
    - For every analyzed email, output 2 to 5 concrete, ordered remediationPlaybook steps across phases (CONTAIN, ERADICATE, RECOVER, HARDEN) showing exactly how to resolve and remove this specific phishing/BEC threat (e.g., tenant-wide email purge, blocking sender/lookalike domains/IPs, revoking SSO/M365 sessions & checking mailbox forwarding rules, out-of-band VIP/Finance verification, registrar takedown, and preventative DMARC/external-banner controls).
-   - Defang URLs/domains/IPs in title and action text; keep optional commandOrRule (such as PowerShell purge/block/session-revoke commands or gateway rules) RAW so analysts can execute them cleanly.`;
+   - Defang all URLs, domains, email addresses, and IPs in title and action text. NEVER output raw PowerShell, Bash, or executable shell commands — validated containment and -WhatIf simulation templates are generated deterministically by the backend.`;
 
 const TRIAGE_RESPONSE_SCHEMA = {
   type: Type.OBJECT,
@@ -532,10 +368,6 @@ const TRIAGE_RESPONSE_SCHEMA = {
             type: Type.STRING,
             description: 'Responsible team (e.g. SOC Tier-2, Messaging Security, IAM / IR, Finance Ops).',
           },
-          commandOrRule: {
-            type: Type.STRING,
-            description: 'Optional ready-to-run containment command or mail/gateway rule (RAW non-defanged syntax, or empty string if none).',
-          },
         },
         required: ['phase', 'title', 'action', 'owner'],
       },
@@ -685,8 +517,12 @@ function extractBearerToken(req: Request): string | null {
   return match ? match[1] : null;
 }
 
-export function createApiApp(options?: { verifyToken?: TokenVerifier }) {
+export function createApiApp(options?: {
+  verifyToken?: TokenVerifier;
+  defaultOrgId?: string;
+}) {
   const verifyToken: TokenVerifier = options?.verifyToken ?? verifyFirebaseIdToken;
+  const defaultOrgId = options?.defaultOrgId ?? DEFAULT_ORG_ID;
   const app = express();
   app.use(express.json({ limit: '10mb' }));
 
@@ -696,48 +532,71 @@ export function createApiApp(options?: { verifyToken?: TokenVerifier }) {
     next();
   });
 
-  // 1. Verifies Firebase ID token cryptographically via Firebase Admin SDK + server revocation check
+  function sendInternalError(res: Response, context: string, err: unknown): void {
+    console.error(`[SOC API Error] ${context}:`, err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Internal server error. Please try again later.' });
+    }
+  }
+
+  async function verifyBearerToken(
+    req: AuthenticatedRequest,
+    res: Response
+  ): Promise<boolean> {
+    const rawToken = extractBearerToken(req);
+    if (!rawToken) {
+      res.status(401).json({ error: 'Authentication required. Provide a Firebase ID token.' });
+      return false;
+    }
+
+    try {
+      if (await isTokenRevoked(rawToken)) {
+        res.status(401).json({ error: 'Session token has been revoked. Please sign in again.' });
+        return false;
+      }
+
+      const verified = await verifyToken(rawToken);
+      req.firebaseToken = verified;
+      req.rawIdToken = rawToken;
+      return true;
+    } catch (err: unknown) {
+      if (err instanceof TokenVerificationError) {
+        const status = err.code === 'CONFIG_ERROR' ? 500 : 401;
+        res.status(status).json({ error: err.message, code: err.code });
+        return false;
+      }
+      if (err instanceof Error && err.name === 'DatabaseOperationError') {
+        sendInternalError(res, 'verifyBearerToken', err);
+        return false;
+      }
+      res.status(401).json({ error: 'Invalid or expired Firebase ID token.' });
+      return false;
+    }
+  }
+
+  // 1. Verifies Firebase ID token cryptographically via Firebase Admin SDK + PostgreSQL revocation check
   async function requireFirebaseToken(
     req: AuthenticatedRequest,
     res: Response,
     next: NextFunction
   ): Promise<void> {
-    const rawToken = extractBearerToken(req);
-    if (!rawToken) {
-      res.status(401).json({ error: 'Authentication required. Provide a Firebase ID token.' });
-      return;
-    }
-
-    if (isTokenRevoked(rawToken)) {
-      res.status(401).json({ error: 'Session token has been revoked. Please sign in again.' });
-      return;
-    }
-
-    try {
-      const verified = await verifyToken(rawToken);
-      req.firebaseToken = verified;
-      req.rawIdToken = rawToken;
-      next();
-    } catch (err: unknown) {
-      if (err instanceof TokenVerificationError) {
-        const status = err.code === 'CONFIG_ERROR' ? 500 : 401;
-        res.status(status).json({ error: err.message, code: err.code });
-        return;
-      }
-      res.status(401).json({ error: 'Invalid or expired Firebase ID token.' });
-    }
+    const ok = await verifyBearerToken(req, res);
+    if (ok) next();
   }
 
-  // 2. Verifies Firebase token AND loads authoritative server-side RBAC profile (never trusts client roles)
+  // 2. Verifies Firebase token AND loads authoritative PostgreSQL RBAC profile (never trusts client roles)
   async function requireAuth(
     req: AuthenticatedRequest,
     res: Response,
     next: NextFunction
   ): Promise<void> {
-    await requireFirebaseToken(req, res, () => {
+    const ok = await verifyBearerToken(req, res);
+    if (!ok) return;
+
+    try {
       const decoded = req.firebaseToken!;
       const rawToken = req.rawIdToken!;
-      const sessionCheck = isUserSessionValid(decoded.uid, decoded.iat, rawToken);
+      const sessionCheck = await isUserSessionValid(decoded.uid, decoded.iat, rawToken);
       if (!sessionCheck.valid) {
         res.status(sessionCheck.status).json({ error: sessionCheck.error });
         return;
@@ -748,7 +607,9 @@ export function createApiApp(options?: { verifyToken?: TokenVerifier }) {
         emailVerified: decoded.emailVerified,
       };
       next();
-    });
+    } catch (err) {
+      sendInternalError(res, 'requireAuth', err);
+    }
   }
 
   // 3. Enforces verified email on sensitive SOC operations
@@ -774,22 +635,30 @@ export function createApiApp(options?: { verifyToken?: TokenVerifier }) {
 
   // 4. Enforces least-privilege RBAC permission on every sensitive operation
   function requirePermission(permission: Permission) {
-    return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
+    return async (
+      req: AuthenticatedRequest,
+      res: Response,
+      next: NextFunction
+    ): Promise<void> => {
       const user = req.authUser;
       if (!user) {
         res.status(401).json({ error: 'Authentication required.' });
         return;
       }
       if (!roleHasPermission(user.role, permission)) {
-        recordAuditEvent({
-          orgId: user.orgId,
-          actorEmail: user.email,
-          actorRole: user.role,
-          action: 'ACCESS_DENIED',
-          target: `${req.method} ${req.path}`,
-          outcome: 'DENY',
-          details: `Least-privilege policy blocked access: missing permission "${permission}".`,
-        });
+        try {
+          await recordAuditEvent({
+            orgId: user.orgId,
+            actorEmail: user.email,
+            actorRole: user.role,
+            action: 'ACCESS_DENIED',
+            target: `${req.method} ${req.path}`,
+            outcome: 'DENY',
+            details: `Least-privilege policy blocked access: missing permission "${permission}".`,
+          });
+        } catch (err) {
+          console.error('[SOC Audit Error] Failed to log ACCESS_DENIED:', err);
+        }
         res.status(403).json({
           error: `Access denied by Principle of Least Privilege. Required permission: ${permission}.`,
         });
@@ -805,65 +674,90 @@ export function createApiApp(options?: { verifyToken?: TokenVerifier }) {
 
   // --- Firebase Authentication Sync & First-Run Admin Bootstrap ---
 
-  app.get('/api/auth/status', (_req: Request, res: Response) => {
-    res.json(getAuthStatus(getFirebaseProjectId()));
+  app.get('/api/auth/status', async (_req: Request, res: Response) => {
+    try {
+      const fbConfig = getFirebaseAdminConfigStatus();
+      const status = await getAuthStatus(fbConfig.projectId, defaultOrgId);
+      res.json({
+        ...status,
+        ...(fbConfig.configError ? { firebaseConfigError: fbConfig.configError } : {}),
+      });
+    } catch (err) {
+      sendInternalError(res, 'GET /api/auth/status', err);
+    }
   });
 
   app.post(
     '/api/auth/bootstrap-admin',
     requireFirebaseToken,
-    (req: AuthenticatedRequest, res: Response) => {
-      const bodyObj = (req.body ?? {}) as Record<string, unknown>;
-      const result = bootstrapFirstAdminWithFirebase({
-        token: req.firebaseToken!,
-        fullName: bodyObj.fullName,
-      });
-      if (!result.ok) {
-        res.status(result.status).json({ error: result.error });
-        return;
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const bodyObj = (req.body ?? {}) as Record<string, unknown>;
+        const result = await bootstrapFirstAdminWithFirebase({
+          token: req.firebaseToken!,
+          fullName: bodyObj.fullName,
+          orgId: defaultOrgId,
+        });
+        if (!result.ok) {
+          res.status(result.status).json({ error: result.error });
+          return;
+        }
+        res.status(201).json({ user: result.user });
+      } catch (err) {
+        sendInternalError(res, 'POST /api/auth/bootstrap-admin', err);
       }
-      res.status(201).json({ user: result.user });
     }
   );
 
   app.post(
     '/api/auth/sync',
     requireFirebaseToken,
-    (req: AuthenticatedRequest, res: Response) => {
-      const bodyObj = (req.body ?? {}) as Record<string, unknown>;
-      // Client-supplied role/orgId are intentionally ignored — server assigns Tier-1 Analyst by default.
-      const result = syncAuthenticatedFirebaseUser({
-        token: req.firebaseToken!,
-        fullName: bodyObj.fullName,
-      });
-      if (!result.ok) {
-        res.status(result.status).json({ error: result.error });
-        return;
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const bodyObj = (req.body ?? {}) as Record<string, unknown>;
+        // Client-supplied role/orgId are intentionally ignored — server assigns Tier-1 Analyst by default.
+        const result = await syncAuthenticatedFirebaseUser({
+          token: req.firebaseToken!,
+          fullName: bodyObj.fullName,
+          orgId: defaultOrgId,
+        });
+        if (!result.ok) {
+          res.status(result.status).json({ error: result.error });
+          return;
+        }
+        res.status(result.created ? 201 : 200).json({ user: result.user });
+      } catch (err) {
+        sendInternalError(res, 'POST /api/auth/sync', err);
       }
-      res.status(result.created ? 201 : 200).json({ user: result.user });
     }
   );
 
   app.post(
     '/api/auth/logout',
     requireFirebaseToken,
-    (req: AuthenticatedRequest, res: Response) => {
-      const decoded = req.firebaseToken!;
-      const rawToken = req.rawIdToken!;
-      revokeRawToken(rawToken, decoded.exp);
-      revokeUserSessions(decoded.uid);
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const decoded = req.firebaseToken!;
+        const rawToken = req.rawIdToken!;
+        const existingProfile = await getUserByUid(decoded.uid);
 
-      recordAuditEvent({
-        orgId: req.authUser?.orgId ?? 'org-acmecorp',
-        actorEmail: decoded.email,
-        actorRole: req.authUser?.role ?? 'tier1_analyst',
-        action: 'USER_LOGOUT',
-        target: decoded.email,
-        outcome: 'ALLOW',
-        details: 'Firebase ID token revoked on server sign-out.',
-      });
+        await revokeRawToken(rawToken, decoded.uid, decoded.exp);
+        await revokeUserSessions(decoded.uid);
 
-      res.json({ ok: true });
+        await recordAuditEvent({
+          orgId: existingProfile?.orgId ?? defaultOrgId,
+          actorEmail: decoded.email,
+          actorRole: existingProfile?.role ?? 'tier1_analyst',
+          action: 'USER_LOGOUT',
+          target: decoded.email,
+          outcome: 'ALLOW',
+          details: 'Firebase ID token revoked durably in PostgreSQL on server sign-out.',
+        });
+
+        res.json({ ok: true });
+      } catch (err) {
+        sendInternalError(res, 'POST /api/auth/logout', err);
+      }
     }
   );
 
@@ -878,8 +772,12 @@ export function createApiApp(options?: { verifyToken?: TokenVerifier }) {
     requireAuth,
     requireVerifiedEmail,
     requirePermission('org_context:read'),
-    (req: AuthenticatedRequest, res: Response) => {
-      res.json({ organizationContext: getOrgContextForOrg(req.authUser!.orgId) });
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        res.json({ organizationContext: await getOrgContextForOrg(req.authUser!.orgId) });
+      } catch (err) {
+        sendInternalError(res, 'GET /api/org-context', err);
+      }
     }
   );
 
@@ -888,11 +786,19 @@ export function createApiApp(options?: { verifyToken?: TokenVerifier }) {
     requireAuth,
     requireVerifiedEmail,
     requirePermission('org_context:write'),
-    (req: AuthenticatedRequest, res: Response) => {
-      const bodyObj = (req.body ?? {}) as Record<string, unknown>;
-      const sanitized = sanitizeOrgContext(bodyObj.organizationContext ?? bodyObj);
-      const updated = setOrgContextForOrg(req.authUser!.orgId, sanitized, req.authUser!);
-      res.json({ organizationContext: updated });
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const bodyObj = (req.body ?? {}) as Record<string, unknown>;
+        const sanitized = sanitizeOrgContext(bodyObj.organizationContext ?? bodyObj);
+        const updated = await setOrgContextForOrg(
+          req.authUser!.orgId,
+          sanitized,
+          req.authUser!
+        );
+        res.json({ organizationContext: updated });
+      } catch (err) {
+        sendInternalError(res, 'PUT /api/org-context', err);
+      }
     }
   );
 
@@ -903,8 +809,12 @@ export function createApiApp(options?: { verifyToken?: TokenVerifier }) {
     requireAuth,
     requireVerifiedEmail,
     requirePermission('cases:read_own'),
-    (req: AuthenticatedRequest, res: Response) => {
-      res.json({ cases: listCasesForUser(req.authUser!) });
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        res.json({ cases: await listCasesForUser(req.authUser!) });
+      } catch (err) {
+        sendInternalError(res, 'GET /api/cases', err);
+      }
     }
   );
 
@@ -913,13 +823,17 @@ export function createApiApp(options?: { verifyToken?: TokenVerifier }) {
     requireAuth,
     requireVerifiedEmail,
     requirePermission('cases:read_own'),
-    (req: AuthenticatedRequest, res: Response) => {
-      const result = getCaseForUser(req.params.id, req.authUser!);
-      if (!result.ok) {
-        res.status(result.status).json({ error: result.error });
-        return;
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const result = await getCaseForUser(req.params.id, req.authUser!);
+        if (!result.ok) {
+          res.status(result.status).json({ error: result.error });
+          return;
+        }
+        res.json({ caseRecord: result.record });
+      } catch (err) {
+        sendInternalError(res, 'GET /api/cases/:id', err);
       }
-      res.json({ caseRecord: result.record });
     }
   );
 
@@ -928,18 +842,22 @@ export function createApiApp(options?: { verifyToken?: TokenVerifier }) {
     requireAuth,
     requireVerifiedEmail,
     requirePermission('cases:note'),
-    (req: AuthenticatedRequest, res: Response) => {
-      const bodyObj = (req.body ?? {}) as Record<string, unknown>;
-      const result = addAnalystNoteToCase({
-        caseId: req.params.id,
-        actor: req.authUser!,
-        content: bodyObj.content,
-      });
-      if (!result.ok) {
-        res.status(result.status).json({ error: result.error });
-        return;
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const bodyObj = (req.body ?? {}) as Record<string, unknown>;
+        const result = await addAnalystNoteToCase({
+          caseId: req.params.id,
+          actor: req.authUser!,
+          content: bodyObj.content,
+        });
+        if (!result.ok) {
+          res.status(result.status).json({ error: result.error });
+          return;
+        }
+        res.status(201).json({ note: result.note });
+      } catch (err) {
+        sendInternalError(res, 'POST /api/cases/:id/notes', err);
       }
-      res.status(201).json({ note: result.note });
     }
   );
 
@@ -948,13 +866,17 @@ export function createApiApp(options?: { verifyToken?: TokenVerifier }) {
     requireAuth,
     requireVerifiedEmail,
     requirePermission('cases:read_own'),
-    (req: AuthenticatedRequest, res: Response) => {
-      const result = deleteCaseForUser(req.params.id, req.authUser!);
-      if (!result.ok) {
-        res.status(result.status).json({ error: result.error });
-        return;
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const result = await deleteCaseForUser(req.params.id, req.authUser!);
+        if (!result.ok) {
+          res.status(result.status).json({ error: result.error });
+          return;
+        }
+        res.json({ ok: true });
+      } catch (err) {
+        sendInternalError(res, 'DELETE /api/cases/:id', err);
       }
-      res.json({ ok: true });
     }
   );
 
@@ -965,8 +887,12 @@ export function createApiApp(options?: { verifyToken?: TokenVerifier }) {
     requireAuth,
     requireVerifiedEmail,
     requirePermission('users:manage'),
-    (req: AuthenticatedRequest, res: Response) => {
-      res.json({ users: listUsersForOrg(req.authUser!.orgId) });
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        res.json({ users: await listUsersForOrg(req.authUser!.orgId) });
+      } catch (err) {
+        sendInternalError(res, 'GET /api/admin/users', err);
+      }
     }
   );
 
@@ -975,18 +901,22 @@ export function createApiApp(options?: { verifyToken?: TokenVerifier }) {
     requireAuth,
     requireVerifiedEmail,
     requirePermission('users:manage'),
-    (req: AuthenticatedRequest, res: Response) => {
-      const bodyObj = (req.body ?? {}) as Record<string, unknown>;
-      const result = updateUserRole({
-        actor: req.authUser!,
-        targetUid: req.params.id,
-        newRole: bodyObj.role,
-      });
-      if (!result.ok) {
-        res.status(result.status).json({ error: result.error });
-        return;
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const bodyObj = (req.body ?? {}) as Record<string, unknown>;
+        const result = await updateUserRole({
+          actor: req.authUser!,
+          targetUid: req.params.id,
+          newRole: bodyObj.role,
+        });
+        if (!result.ok) {
+          res.status(result.status).json({ error: result.error });
+          return;
+        }
+        res.json({ user: result.user });
+      } catch (err) {
+        sendInternalError(res, 'PATCH /api/admin/users/:id/role', err);
       }
-      res.json({ user: result.user });
     }
   );
 
@@ -995,18 +925,22 @@ export function createApiApp(options?: { verifyToken?: TokenVerifier }) {
     requireAuth,
     requireVerifiedEmail,
     requirePermission('users:manage'),
-    (req: AuthenticatedRequest, res: Response) => {
-      const bodyObj = (req.body ?? {}) as Record<string, unknown>;
-      const result = updateUserStatus({
-        actor: req.authUser!,
-        targetUid: req.params.id,
-        newStatus: bodyObj.status,
-      });
-      if (!result.ok) {
-        res.status(result.status).json({ error: result.error });
-        return;
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const bodyObj = (req.body ?? {}) as Record<string, unknown>;
+        const result = await updateUserStatus({
+          actor: req.authUser!,
+          targetUid: req.params.id,
+          newStatus: bodyObj.status,
+        });
+        if (!result.ok) {
+          res.status(result.status).json({ error: result.error });
+          return;
+        }
+        res.json({ user: result.user });
+      } catch (err) {
+        sendInternalError(res, 'PATCH /api/admin/users/:id/status', err);
       }
-      res.json({ user: result.user });
     }
   );
 
@@ -1015,8 +949,12 @@ export function createApiApp(options?: { verifyToken?: TokenVerifier }) {
     requireAuth,
     requireVerifiedEmail,
     requirePermission('audit:view'),
-    (req: AuthenticatedRequest, res: Response) => {
-      res.json({ entries: getAuditLogForOrg(req.authUser!.orgId) });
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        res.json({ entries: await getAuditLogForOrg(req.authUser!.orgId) });
+      } catch (err) {
+        sendInternalError(res, 'GET /api/admin/audit-log', err);
+      }
     }
   );
 
@@ -1026,8 +964,12 @@ export function createApiApp(options?: { verifyToken?: TokenVerifier }) {
     '/api/quota',
     requireAuth,
     requireVerifiedEmail,
-    (_req: AuthenticatedRequest, res: Response) => {
-      res.json({ quota: getQuotaSnapshot() });
+    async (_req: AuthenticatedRequest, res: Response) => {
+      try {
+        res.json({ quota: await getQuotaSnapshot() });
+      } catch (err) {
+        sendInternalError(res, 'GET /api/quota', err);
+      }
     }
   );
 
@@ -1092,7 +1034,14 @@ export function createApiApp(options?: { verifyToken?: TokenVerifier }) {
   const requestedOrgContext = sanitizeOrgContext(bodyObj.organizationContext);
   // Enforce least privilege: only soc_admin can override companyDomain/VIPs on the fly;
   // Tier-1 and Tier-2 always inherit their organization's admin-governed domain & VIP watchlist.
-  const authoritativeOrg = getOrgContextForOrg(authUser.orgId);
+  let authoritativeOrg: OrganizationContext;
+  try {
+    authoritativeOrg = await getOrgContextForOrg(authUser.orgId);
+  } catch (err) {
+    sendInternalError(res, 'POST /api/triage getOrgContextForOrg', err);
+    return;
+  }
+
   const orgContext: OrganizationContext = roleHasPermission(
     authUser.role,
     'org_context:write'
@@ -1114,18 +1063,22 @@ export function createApiApp(options?: { verifyToken?: TokenVerifier }) {
   // 1. Return cached Gemini report immediately (0 API calls), saved as org/owner case and filtered for role
   const cached = getCachedReport(fingerprint);
   if (cached) {
-    const caseCopy = { ...cached, id: crypto.randomUUID(), analyzedAt: new Date().toISOString() };
-    saveSocCase({
-      actor: authUser,
-      headers: rawHeaders,
-      body: rawBody,
-      fileName,
-      report: caseCopy,
-    });
-    res.json({
-      report: filterReportForRole(caseCopy, authUser.role),
-      quota: getQuotaSnapshot(),
-    });
+    try {
+      const caseCopy = { ...cached, id: crypto.randomUUID(), analyzedAt: new Date().toISOString() };
+      await saveSocCase({
+        actor: authUser,
+        headers: rawHeaders,
+        body: rawBody,
+        fileName,
+        report: caseCopy,
+      });
+      res.json({
+        report: filterReportForRole(caseCopy, authUser.role),
+        quota: await getQuotaSnapshot(),
+      });
+    } catch (err) {
+      sendInternalError(res, 'POST /api/triage cache save', err);
+    }
     return;
   }
 
@@ -1209,15 +1162,37 @@ ${compactedBody || '(No email body provided)'}
       Boolean(validScreenshot)
     );
 
-    // 4. Check local quota guardrails (5 RPM / 200K TPM / 20 RPD) BEFORE calling Gemini
-    const quotaCheck = checkQuotaAllowance(estimatedTokens);
-    if (!quotaCheck.allowed) {
-      const fallbackReport = buildRuleBasedFallbackReport({
+    const buildValidatedFallback = (fallbackOpts: {
+      quotaExhausted: QuotaExhaustedReason;
+      quotaMessage: string;
+      retryAfterSeconds?: number;
+    }): TriageReport => {
+      const baseReport = buildRuleBasedFallbackReport({
         headers: rawHeaders,
         body: rawBody,
         fileName,
         hasScreenshot: Boolean(validScreenshot),
         orgContext,
+        quotaExhausted: fallbackOpts.quotaExhausted,
+        quotaMessage: fallbackOpts.quotaMessage,
+        retryAfterSeconds: fallbackOpts.retryAfterSeconds,
+      });
+      return {
+        ...baseReport,
+        remediationPlaybook: attachDeterministicRemediationTemplates({
+          steps: baseReport.remediationPlaybook ?? [],
+          verdict: baseReport.verdict,
+          mitreTechniqueId: baseReport.mitreAttack.techniqueId,
+          localPre,
+          orgContext,
+        }),
+      };
+    };
+
+    // 4. Check persistent PostgreSQL quota guardrails (5 RPM / 200K TPM / 20 RPD) BEFORE calling Gemini
+    const quotaCheck = await checkQuotaAllowance(estimatedTokens);
+    if (!quotaCheck.allowed) {
+      const fallbackReport = buildValidatedFallback({
         quotaExhausted: quotaCheck.reason,
         quotaMessage: quotaCheck.message,
         retryAfterSeconds: quotaCheck.retryAfterSeconds,
@@ -1225,7 +1200,7 @@ ${compactedBody || '(No email body provided)'}
       return {
         httpStatus: 429,
         report: fallbackReport,
-        quota: getQuotaSnapshot(),
+        quota: await getQuotaSnapshot(),
         retryAfterSeconds: quotaCheck.retryAfterSeconds,
         error: quotaCheck.message,
       };
@@ -1248,7 +1223,7 @@ ${compactedBody || '(No email body provided)'}
       const ai = getGeminiClient();
 
       // Single primary AI request per investigation — NO automatic retries that waste quota
-      recordGeminiUsage(estimatedTokens);
+      await recordGeminiUsage(estimatedTokens);
 
       const response = await ai.models.generateContent({
         model: 'gemini-4-hydrogen',
@@ -1265,19 +1240,14 @@ ${compactedBody || '(No email body provided)'}
       if (!rawText) {
         const msg =
           'Gemini returned an empty response. All locally extracted headers, IoCs, and SIEM hunt queries have been preserved in this Local Rule-Based Fallback Report.';
-        const fallbackReport = buildRuleBasedFallbackReport({
-          headers: rawHeaders,
-          body: rawBody,
-          fileName,
-          hasScreenshot: Boolean(validScreenshot),
-          orgContext,
+        const fallbackReport = buildValidatedFallback({
           quotaExhausted: 'UPSTREAM_ERROR',
           quotaMessage: msg,
         });
         return {
           httpStatus: 502,
           report: fallbackReport,
-          quota: getQuotaSnapshot(),
+          quota: await getQuotaSnapshot(),
           error: msg,
         };
       }
@@ -1288,19 +1258,14 @@ ${compactedBody || '(No email body provided)'}
       } catch {
         const msg =
           'Gemini returned malformed JSON. All locally extracted headers, IoCs, and SIEM hunt queries have been preserved in this Local Rule-Based Fallback Report.';
-        const fallbackReport = buildRuleBasedFallbackReport({
-          headers: rawHeaders,
-          body: rawBody,
-          fileName,
-          hasScreenshot: Boolean(validScreenshot),
-          orgContext,
+        const fallbackReport = buildValidatedFallback({
           quotaExhausted: 'UPSTREAM_ERROR',
           quotaMessage: msg,
         });
         return {
           httpStatus: 502,
           report: fallbackReport,
-          quota: getQuotaSnapshot(),
+          quota: await getQuotaSnapshot(),
           error: msg,
         };
       }
@@ -1402,22 +1367,27 @@ ${compactedBody || '(No email body provided)'}
           ? val
           : 'CONTAIN';
 
-      const normalizedPlaybook: RemediationStep[] = rawPlaybook
+      const normalizedVerdict = normalizeVerdict(parsed.verdict);
+      const mitreTechniqueId = String(rawMitre.techniqueId || 'N/A').trim();
+
+      // NEVER trust or preserve raw Gemini-generated shell commands; attach deterministic backend-validated templates only
+      const basePlaybookSteps: RemediationStep[] = rawPlaybook
         .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-        .map((item) => {
-          const cmd =
-            typeof item.commandOrRule === 'string' && item.commandOrRule.trim().length > 0
-              ? item.commandOrRule.trim()
-              : undefined;
-          return {
-            phase: normalizePhase(item.phase),
-            title: defangNarrativeText(String(item.title ?? '').trim()),
-            action: defangNarrativeText(String(item.action ?? '').trim()),
-            owner: String(item.owner ?? 'SOC Tier-2').trim(),
-            commandOrRule: cmd,
-          };
-        })
+        .map((item) => ({
+          phase: normalizePhase(item.phase),
+          title: defangNarrativeText(String(item.title ?? '').trim()),
+          action: defangNarrativeText(String(item.action ?? '').trim()),
+          owner: String(item.owner ?? 'SOC Tier-2').trim(),
+        }))
         .filter((step) => step.title.length > 0 && step.action.length > 0);
+
+      const normalizedPlaybook = attachDeterministicRemediationTemplates({
+        steps: basePlaybookSteps,
+        verdict: normalizedVerdict,
+        mitreTechniqueId,
+        localPre,
+        orgContext,
+      });
 
       const report: TriageReport = {
         id: crypto.randomUUID(),
@@ -1425,10 +1395,10 @@ ${compactedBody || '(No email body provided)'}
         subjectSummary: defangNarrativeText(
           String(parsed.subjectSummary || localPre.subject || 'Reported Email Investigation')
         ),
-        verdict: normalizeVerdict(parsed.verdict),
+        verdict: normalizedVerdict,
         confidenceScore,
         mitreAttack: {
-          techniqueId: String(rawMitre.techniqueId || 'N/A').trim(),
+          techniqueId: mitreTechniqueId,
           techniqueName: String(rawMitre.techniqueName || 'Unclassified').trim(),
           tactic: String(rawMitre.tactic || 'None').trim(),
         },
@@ -1494,7 +1464,7 @@ ${compactedBody || '(No email body provided)'}
       return {
         httpStatus: 200,
         report,
-        quota: getQuotaSnapshot(),
+        quota: await getQuotaSnapshot(),
       };
     } catch (err: unknown) {
       const errorObj = err as { status?: number; code?: number; message?: string };
@@ -1503,13 +1473,8 @@ ${compactedBody || '(No email body provided)'}
 
       // Handle HTTP 429 RESOURCE_EXHAUSTED properly -> return rule-based fallback preserving all evidence
       if (status === 429 || /RESOURCE_EXHAUSTED|429|quota/i.test(message)) {
-        const classified = classify429Error(message);
-        const fallbackReport = buildRuleBasedFallbackReport({
-          headers: rawHeaders,
-          body: rawBody,
-          fileName,
-          hasScreenshot: Boolean(validScreenshot),
-          orgContext,
+        const classified = await classifyAndPersist429Error(message);
+        const fallbackReport = buildValidatedFallback({
           quotaExhausted: classified.reason,
           quotaMessage: classified.userMessage,
           retryAfterSeconds: classified.retryAfterSeconds,
@@ -1517,7 +1482,7 @@ ${compactedBody || '(No email body provided)'}
         return {
           httpStatus: 429,
           report: fallbackReport,
-          quota: getQuotaSnapshot(),
+          quota: await getQuotaSnapshot(),
           retryAfterSeconds: classified.retryAfterSeconds,
           error: classified.userMessage,
         };
@@ -1539,12 +1504,7 @@ ${compactedBody || '(No email body provided)'}
         console.error('[SOC Triage API Error]', err);
       }
 
-      const fallbackReport = buildRuleBasedFallbackReport({
-        headers: rawHeaders,
-        body: rawBody,
-        fileName,
-        hasScreenshot: Boolean(validScreenshot),
-        orgContext,
+      const fallbackReport = buildValidatedFallback({
         quotaExhausted: 'UPSTREAM_ERROR',
         quotaMessage: readableError,
       });
@@ -1552,7 +1512,7 @@ ${compactedBody || '(No email body provided)'}
       return {
         httpStatus,
         report: fallbackReport,
-        quota: getQuotaSnapshot(),
+        quota: await getQuotaSnapshot(),
         error: readableError,
       };
     }
@@ -1562,14 +1522,14 @@ ${compactedBody || '(No email body provided)'}
 
   try {
     const result = await executionPromise;
-    saveSocCase({
+    await saveSocCase({
       actor: authUser,
       headers: rawHeaders,
       body: rawBody,
       fileName,
       report: result.report,
     });
-    recordAuditEvent({
+    await recordAuditEvent({
       orgId: authUser.orgId,
       actorEmail: authUser.email,
       actorRole: authUser.role,
@@ -1586,6 +1546,8 @@ ${compactedBody || '(No email body provided)'}
       quota: result.quota,
       error: result.error,
     });
+  } catch (err) {
+    sendInternalError(res, 'POST /api/triage persist', err);
   } finally {
     inFlightRequests.delete(fingerprint);
   }

@@ -11,6 +11,7 @@ import {
 } from 'firebase/auth';
 import {
   AlertOctagon,
+  AlertTriangle,
   Check,
   CheckCircle2,
   Eye,
@@ -37,6 +38,7 @@ type AuthMode = 'bootstrap' | 'login' | 'signup' | 'reset';
 interface AuthPageProps {
   pendingVerificationUser: FirebaseUser | null;
   pendingBootstrapClaim: boolean;
+  serverConfigError?: string | null;
   onSyncComplete: (user: AuthUser) => void;
   onVerificationRefreshed: (user: FirebaseUser, claimAdmin: boolean) => Promise<void>;
   onSignOutPending: () => Promise<void>;
@@ -77,6 +79,7 @@ function mapFirebaseAuthError(err: unknown, projectId: string): string {
 export function AuthPage({
   pendingVerificationUser,
   pendingBootstrapClaim,
+  serverConfigError,
   onSyncComplete,
   onVerificationRefreshed,
   onSignOutPending,
@@ -97,7 +100,14 @@ export function AuthPage({
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [configError, setConfigError] = useState<string | null>(serverConfigError ?? null);
   const [infoNotice, setInfoNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (serverConfigError) {
+      setConfigError(serverConfigError);
+    }
+  }, [serverConfigError]);
 
   useEffect(() => {
     let active = true;
@@ -107,6 +117,9 @@ export function AuthPage({
         if (!active || !data) return;
         setAuthStatus(data);
         setMode(data.needsAdminBootstrap ? 'bootstrap' : 'login');
+        if (data.firebaseConfigError) {
+          setConfigError(data.firebaseConfigError);
+        }
       })
       .catch(() => {
         // Default cleanly to login if probe fails
@@ -139,7 +152,7 @@ export function AuthPage({
     fbUser: FirebaseUser,
     intent: 'bootstrap' | 'sync',
     explicitName?: string
-  ) => {
+  ): Promise<boolean> => {
     const idToken = await fbUser.getIdToken(true);
     const endpoint =
       intent === 'bootstrap' ? '/api/auth/bootstrap-admin' : '/api/auth/sync';
@@ -154,8 +167,18 @@ export function AuthPage({
       }),
     });
 
-    const data = (await response.json()) as { user?: AuthUser; error?: string };
+    const data = (await response.json().catch(() => ({}))) as {
+      user?: AuthUser;
+      error?: string;
+      code?: string;
+    };
     if (!response.ok || !data.user) {
+      if (data.code === 'CONFIG_ERROR') {
+        setConfigError(
+          data.error || 'Server Firebase Admin SDK configuration error.'
+        );
+        return false;
+      }
       if (intent === 'bootstrap' && response.status === 409) {
         setAuthStatus((prev) => ({ ...prev, needsAdminBootstrap: false }));
         setMode('login');
@@ -163,7 +186,9 @@ export function AuthPage({
       throw new Error(data.error || 'Failed to synchronize RBAC profile with server.');
     }
 
+    setConfigError(null);
     onSyncComplete(data.user);
+    return true;
   };
 
   const handleGoogleSignIn = async () => {
@@ -251,6 +276,9 @@ export function AuthPage({
       );
       await updateProfile(credential.user, { displayName: fullName.trim() });
       await sendEmailVerification(credential.user);
+      setInfoNotice(
+        `Verification email sent to ${trimmedEmail}. Open the link in your inbox (or spam folder), then click "I've Verified My Email — Continue".`
+      );
 
       // Provision initial RBAC profile on backend (bootstrap requires verified email first)
       await onVerificationRefreshed(credential.user, mode === 'bootstrap');
@@ -335,6 +363,25 @@ export function AuthPage({
         <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
           {/* Left Column: Auth / Verification Form */}
           <div className="lg:col-span-6 rounded-xl border border-[#1F2937] bg-[#111827] p-6">
+            {configError && (
+              <div
+                role="alert"
+                aria-label="Server Firebase Configuration Error"
+                className="mb-4 flex items-start gap-2.5 rounded-lg border border-amber-500/45 bg-amber-950/35 px-3.5 py-3 text-xs text-amber-200"
+              >
+                <AlertTriangle
+                  className="mt-0.5 h-4 w-4 shrink-0 text-amber-400"
+                  aria-hidden="true"
+                />
+                <div className="space-y-1">
+                  <p className="font-semibold text-amber-100">
+                    Server Firebase Configuration Error
+                  </p>
+                  <p className="leading-relaxed text-amber-200/90">{configError}</p>
+                </div>
+              </div>
+            )}
+
             {pendingVerificationUser ? (
               <div className="space-y-4">
                 <div className="flex items-start gap-3">

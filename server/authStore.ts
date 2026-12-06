@@ -1,4 +1,14 @@
 import crypto from 'node:crypto';
+import { and, desc, eq, gte, inArray, lt } from 'drizzle-orm';
+import { getDb } from '../src/db/index.ts';
+import {
+  analystNotes,
+  auditLogs,
+  organizations,
+  revokedTokens,
+  socCases,
+  users,
+} from '../src/db/schema.ts';
 import type {
   AdminUserRecord,
   AnalystNote,
@@ -13,28 +23,6 @@ import { DEFAULT_ORGANIZATION_CONTEXT } from '../src/data/sampleEmails.ts';
 import type { VerifiedFirebaseToken } from './firebaseAdmin.ts';
 
 export const DEFAULT_ORG_ID = 'org-acmecorp';
-
-interface StoredUser {
-  id: string;
-  uid: string;
-  orgId: string;
-  fullName: string;
-  email: string;
-  emailVerified: boolean;
-  role: UserRole;
-  status: 'active' | 'suspended';
-  createdAt: string;
-  lastLoginAt?: string;
-  revokedAfterSec: number;
-  isEnvManaged?: boolean;
-}
-
-interface OrganizationRecord {
-  id: string;
-  name: string;
-  context: OrganizationContext;
-  bootstrapLocked: boolean;
-}
 
 export interface SocCaseRecord {
   id: string;
@@ -51,33 +39,22 @@ export interface SocCaseRecord {
   updatedAt: string;
 }
 
-const MAX_AUDIT_ENTRIES = 250;
-const MAX_CASES_PER_ORG = 200;
+const MAX_AUDIT_RETURN_ENTRIES = 250;
 const VALID_ROLES = new Set<UserRole>(['tier1_analyst', 'tier2_responder', 'soc_admin']);
 
-const organizations = new Map<string, OrganizationRecord>();
-const usersByUid = new Map<string, StoredUser>();
-const casesById = new Map<string, SocCaseRecord>();
-const auditLog: AuditLogEntry[] = [];
-
-// Server-side revocation ledger: tokenHash -> expSec (rejects replayed ID tokens immediately on logout)
-const revokedTokenHashes = new Map<string, number>();
-
-function seedDefaultOrg(): void {
-  if (!organizations.has(DEFAULT_ORG_ID)) {
-    organizations.set(DEFAULT_ORG_ID, {
-      id: DEFAULT_ORG_ID,
-      name: 'AcmeCorp SOC',
-      context: {
-        ...DEFAULT_ORGANIZATION_CONTEXT,
-        vipExecutives: DEFAULT_ORGANIZATION_CONTEXT.vipExecutives.map((v) => ({ ...v })),
-      },
-      bootstrapLocked: false,
-    });
+export class DatabaseOperationError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'DatabaseOperationError';
   }
 }
 
-seedDefaultOrg();
+function wrapDbError(context: string, error: unknown): never {
+  console.error(`[SOC DB Error] ${context}:`, error);
+  throw new DatabaseOperationError('Database operation failed. Please try again later.', {
+    cause: error,
+  });
+}
 
 function getEnvAdminEmail(): string {
   return (process.env.SOC_ADMIN_EMAIL ?? '').trim().toLowerCase();
@@ -87,89 +64,17 @@ function hashToken(rawToken: string): string {
   return crypto.createHash('sha256').update(rawToken).digest('hex');
 }
 
-function pruneRevokedTokens(nowSec = Math.floor(Date.now() / 1000)): void {
-  for (const [hash, exp] of revokedTokenHashes.entries()) {
-    if (exp <= nowSec) {
-      revokedTokenHashes.delete(hash);
-    }
-  }
+function toIsoString(val: Date | string | null | undefined): string | undefined {
+  if (!val) return undefined;
+  return val instanceof Date ? val.toISOString() : new Date(val).toISOString();
 }
 
-export function isTokenRevoked(rawToken: string): boolean {
-  pruneRevokedTokens();
-  return revokedTokenHashes.has(hashToken(rawToken));
-}
+type DbUserRow = typeof users.$inferSelect;
+type DbOrgRow = typeof organizations.$inferSelect;
+type DbCaseRow = typeof socCases.$inferSelect;
+type DbNoteRow = typeof analystNotes.$inferSelect;
 
-export function revokeRawToken(rawToken: string, expSec: number): void {
-  pruneRevokedTokens();
-  revokedTokenHashes.set(hashToken(rawToken), expSec);
-}
-
-export function revokeUserSessions(uid: string): void {
-  const user = usersByUid.get(uid);
-  if (user) {
-    // Reject any token issued at or before this second
-    user.revokedAfterSec = Math.floor(Date.now() / 1000);
-  }
-}
-
-export function isUserSessionValid(
-  uid: string,
-  tokenIssuedAtSec: number,
-  rawToken: string
-): { valid: true; user: AuthUser } | { valid: false; status: number; error: string } {
-  if (isTokenRevoked(rawToken)) {
-    return {
-      valid: false,
-      status: 401,
-      error: 'Session has been revoked. Please sign in again.',
-    };
-  }
-
-  const record = usersByUid.get(uid);
-  if (!record) {
-    return {
-      valid: false,
-      status: 401,
-      error: 'User profile not provisioned yet. Complete sign-in sync first.',
-    };
-  }
-
-  if (record.status !== 'active') {
-    return {
-      valid: false,
-      status: 403,
-      error: 'This account has been suspended by a SOC Administrator.',
-    };
-  }
-
-  if (record.revokedAfterSec > 0 && tokenIssuedAtSec <= record.revokedAfterSec) {
-    return {
-      valid: false,
-      status: 401,
-      error: 'Session was revoked after sign-out or role suspension. Please sign in again.',
-    };
-  }
-
-  return { valid: true, user: toAuthUser(record) };
-}
-
-export function recordAuditEvent(entry: Omit<AuditLogEntry, 'id' | 'timestamp'>): void {
-  auditLog.unshift({
-    id: crypto.randomUUID(),
-    timestamp: new Date().toISOString(),
-    ...entry,
-  });
-  if (auditLog.length > MAX_AUDIT_ENTRIES) {
-    auditLog.length = MAX_AUDIT_ENTRIES;
-  }
-}
-
-export function getAuditLogForOrg(orgId: string): AuditLogEntry[] {
-  return auditLog.filter((entry) => entry.orgId === orgId).slice(0, MAX_AUDIT_ENTRIES);
-}
-
-function toAuthUser(record: StoredUser): AuthUser {
+function toAuthUser(record: DbUserRow): AuthUser {
   return {
     id: record.uid,
     uid: record.uid,
@@ -180,12 +85,12 @@ function toAuthUser(record: StoredUser): AuthUser {
     role: record.role,
     status: record.status,
     permissions: [...ROLE_PERMISSIONS[record.role]],
-    createdAt: record.createdAt,
-    lastLoginAt: record.lastLoginAt,
+    createdAt: toIsoString(record.createdAt) ?? new Date().toISOString(),
+    lastLoginAt: toIsoString(record.lastLoginAt),
   };
 }
 
-function toAdminUserRecord(record: StoredUser): AdminUserRecord {
+function toAdminUserRecord(record: DbUserRow): AdminUserRecord {
   return {
     id: record.uid,
     uid: record.uid,
@@ -195,63 +100,45 @@ function toAdminUserRecord(record: StoredUser): AdminUserRecord {
     emailVerified: record.emailVerified,
     role: record.role,
     status: record.status,
-    createdAt: record.createdAt,
-    lastLoginAt: record.lastLoginAt,
+    createdAt: toIsoString(record.createdAt) ?? new Date().toISOString(),
+    lastLoginAt: toIsoString(record.lastLoginAt),
     isEnvManaged: record.isEnvManaged,
   };
 }
 
-export function ensureOrganization(
-  orgId: string,
-  name: string,
-  context?: OrganizationContext
-): OrganizationRecord {
-  const existing = organizations.get(orgId);
-  if (existing) return existing;
-  const created: OrganizationRecord = {
-    id: orgId,
-    name,
-    context: context
-      ? {
-          companyDomain: context.companyDomain,
-          targetDepartment: context.targetDepartment,
-          vipExecutives: context.vipExecutives.map((v) => ({ ...v })),
-        }
-      : {
-          ...DEFAULT_ORGANIZATION_CONTEXT,
-          vipExecutives: DEFAULT_ORGANIZATION_CONTEXT.vipExecutives.map((v) => ({ ...v })),
-        },
-    bootstrapLocked: false,
-  };
-  organizations.set(orgId, created);
-  return created;
-}
-
-export function hasAnyAdmin(orgId = DEFAULT_ORG_ID): boolean {
-  const org = organizations.get(orgId);
-  if (org?.bootstrapLocked) return true;
-  if (orgId === DEFAULT_ORG_ID && Boolean(getEnvAdminEmail())) {
-    return true;
-  }
-  for (const user of usersByUid.values()) {
-    if (user.orgId === orgId && user.role === 'soc_admin') {
-      return true;
-    }
-  }
-  return false;
-}
-
-export function getAuthStatus(firebaseProjectId: string): {
-  needsAdminBootstrap: boolean;
-  envAdminConfigured: boolean;
-  firebaseProjectId: string;
-} {
-  seedDefaultOrg();
-  const envAdminConfigured = Boolean(getEnvAdminEmail());
+function toOrgContext(org: DbOrgRow): OrganizationContext {
   return {
-    needsAdminBootstrap: !hasAnyAdmin(DEFAULT_ORG_ID),
-    envAdminConfigured,
-    firebaseProjectId,
+    companyDomain: org.companyDomain,
+    targetDepartment: org.targetDepartment as OrganizationContext['targetDepartment'],
+    vipExecutives: (org.vipExecutives ?? []).map((v) => ({ ...v })),
+  };
+}
+
+function toAnalystNote(row: DbNoteRow): AnalystNote {
+  return {
+    id: row.id,
+    authorUid: row.authorUid,
+    authorEmail: row.authorEmail,
+    authorRole: row.authorRole,
+    content: row.content,
+    createdAt: toIsoString(row.createdAt) ?? new Date().toISOString(),
+  };
+}
+
+function toSocCaseRecord(row: DbCaseRow, notes: AnalystNote[]): SocCaseRecord {
+  return {
+    id: row.id,
+    orgId: row.orgId,
+    ownerUid: row.ownerUid,
+    ownerEmail: row.ownerEmail,
+    label: row.label,
+    headers: row.headers,
+    body: row.body,
+    fileName: row.fileName ?? undefined,
+    report: row.report,
+    analystNotes: notes,
+    createdAt: toIsoString(row.createdAt) ?? new Date().toISOString(),
+    updatedAt: toIsoString(row.updatedAt) ?? new Date().toISOString(),
   };
 }
 
@@ -267,20 +154,265 @@ function deriveDisplayName(token: VerifiedFirebaseToken, explicitName?: unknown)
 }
 
 /**
- * One-time atomic first-run SOC Administrator bootstrap.
- * Requires a verified Firebase ID token with emailVerified === true.
- * Permanently locks bootstrap once the first administrator is claimed.
+ * Ensures an organization exists in PostgreSQL without overwriting or discarding
+ * existing records (onConflictDoNothing).
  */
-export function bootstrapFirstAdminWithFirebase(params: {
+export async function ensureOrganization(
+  orgId: string,
+  name: string,
+  context?: OrganizationContext
+): Promise<DbOrgRow> {
+  try {
+    const db = getDb();
+    const initialContext = context
+      ? {
+          companyDomain: context.companyDomain,
+          targetDepartment: context.targetDepartment,
+          vipExecutives: context.vipExecutives.map((v) => ({ ...v })),
+        }
+      : {
+          ...DEFAULT_ORGANIZATION_CONTEXT,
+          vipExecutives: DEFAULT_ORGANIZATION_CONTEXT.vipExecutives.map((v) => ({ ...v })),
+        };
+
+    await db
+      .insert(organizations)
+      .values({
+        id: orgId,
+        name,
+        companyDomain: initialContext.companyDomain,
+        targetDepartment: initialContext.targetDepartment,
+        vipExecutives: initialContext.vipExecutives,
+        bootstrapLocked: false,
+      })
+      .onConflictDoNothing({ target: organizations.id });
+
+    const [existing] = await db
+      .select()
+      .from(organizations)
+      .where(eq(organizations.id, orgId))
+      .limit(1);
+
+    if (!existing) {
+      throw new Error(`Organization "${orgId}" could not be initialized.`);
+    }
+    return existing;
+  } catch (error) {
+    wrapDbError('ensureOrganization', error);
+  }
+}
+
+export async function recordAuditEvent(
+  entry: Omit<AuditLogEntry, 'id' | 'timestamp'>
+): Promise<void> {
+  try {
+    const db = getDb();
+    await db.insert(auditLogs).values({
+      id: crypto.randomUUID(),
+      orgId: entry.orgId,
+      actorEmail: entry.actorEmail,
+      actorRole: entry.actorRole,
+      action: entry.action,
+      target: entry.target ?? null,
+      outcome: entry.outcome,
+      details: entry.details,
+    });
+  } catch (error) {
+    wrapDbError('recordAuditEvent', error);
+  }
+}
+
+export async function getAuditLogForOrg(orgId: string): Promise<AuditLogEntry[]> {
+  try {
+    const db = getDb();
+    const rows = await db
+      .select()
+      .from(auditLogs)
+      .where(eq(auditLogs.orgId, orgId))
+      .orderBy(desc(auditLogs.timestamp))
+      .limit(MAX_AUDIT_RETURN_ENTRIES);
+
+    return rows.map((row) => ({
+      id: row.id,
+      orgId: row.orgId,
+      timestamp: toIsoString(row.timestamp) ?? new Date().toISOString(),
+      actorEmail: row.actorEmail,
+      actorRole: row.actorRole,
+      action: row.action,
+      target: row.target ?? undefined,
+      outcome: row.outcome,
+      details: row.details,
+    }));
+  } catch (error) {
+    wrapDbError('getAuditLogForOrg', error);
+  }
+}
+
+export async function isTokenRevoked(rawToken: string): Promise<boolean> {
+  try {
+    const db = getDb();
+    const nowSec = Math.floor(Date.now() / 1000);
+    const tokenHash = hashToken(rawToken);
+    const [row] = await db
+      .select({ tokenHash: revokedTokens.tokenHash })
+      .from(revokedTokens)
+      .where(and(eq(revokedTokens.tokenHash, tokenHash), gte(revokedTokens.expiresAtSec, nowSec)))
+      .limit(1);
+    return Boolean(row);
+  } catch (error) {
+    wrapDbError('isTokenRevoked', error);
+  }
+}
+
+export async function revokeRawToken(
+  rawToken: string,
+  uid: string,
+  expSec: number
+): Promise<void> {
+  try {
+    const db = getDb();
+    const nowSec = Math.floor(Date.now() / 1000);
+    const tokenHash = hashToken(rawToken);
+
+    // Opportunistically prune already-expired token hashes
+    await db.delete(revokedTokens).where(lt(revokedTokens.expiresAtSec, nowSec));
+
+    await db
+      .insert(revokedTokens)
+      .values({
+        tokenHash,
+        uid,
+        expiresAtSec: expSec,
+      })
+      .onConflictDoUpdate({
+        target: revokedTokens.tokenHash,
+        set: { expiresAtSec: expSec, revokedAt: new Date() },
+      });
+  } catch (error) {
+    wrapDbError('revokeRawToken', error);
+  }
+}
+
+export async function revokeUserSessions(uid: string): Promise<void> {
+  try {
+    const db = getDb();
+    const nowSec = Math.floor(Date.now() / 1000);
+    await db
+      .update(users)
+      .set({ revokedAfterSec: nowSec })
+      .where(eq(users.uid, uid));
+  } catch (error) {
+    wrapDbError('revokeUserSessions', error);
+  }
+}
+
+export async function isUserSessionValid(
+  uid: string,
+  tokenIssuedAtSec: number,
+  rawToken: string
+): Promise<
+  { valid: true; user: AuthUser } | { valid: false; status: number; error: string }
+> {
+  if (await isTokenRevoked(rawToken)) {
+    return {
+      valid: false,
+      status: 401,
+      error: 'Session has been revoked. Please sign in again.',
+    };
+  }
+
+  try {
+    const db = getDb();
+    const [record] = await db.select().from(users).where(eq(users.uid, uid)).limit(1);
+    if (!record) {
+      return {
+        valid: false,
+        status: 401,
+        error: 'User profile not provisioned yet. Complete sign-in sync first.',
+      };
+    }
+
+    if (record.status !== 'active') {
+      return {
+        valid: false,
+        status: 403,
+        error: 'This account has been suspended by a SOC Administrator.',
+      };
+    }
+
+    if (record.revokedAfterSec > 0 && tokenIssuedAtSec <= record.revokedAfterSec) {
+      return {
+        valid: false,
+        status: 401,
+        error: 'Session was revoked after sign-out or role suspension. Please sign in again.',
+      };
+    }
+
+    return { valid: true, user: toAuthUser(record) };
+  } catch (error) {
+    wrapDbError('isUserSessionValid', error);
+  }
+}
+
+export async function hasAnyAdmin(orgId = DEFAULT_ORG_ID): Promise<boolean> {
+  try {
+    const db = getDb();
+    const [org] = await db
+      .select({ bootstrapLocked: organizations.bootstrapLocked })
+      .from(organizations)
+      .where(eq(organizations.id, orgId))
+      .limit(1);
+
+    if (org?.bootstrapLocked) return true;
+    if (orgId === DEFAULT_ORG_ID && Boolean(getEnvAdminEmail())) {
+      return true;
+    }
+
+    const [adminRow] = await db
+      .select({ uid: users.uid })
+      .from(users)
+      .where(and(eq(users.orgId, orgId), eq(users.role, 'soc_admin')))
+      .limit(1);
+
+    return Boolean(adminRow);
+  } catch (error) {
+    wrapDbError('hasAnyAdmin', error);
+  }
+}
+
+export async function getAuthStatus(
+  firebaseProjectId: string,
+  orgId = DEFAULT_ORG_ID
+): Promise<{
+  needsAdminBootstrap: boolean;
+  envAdminConfigured: boolean;
+  firebaseProjectId: string;
+}> {
+  await ensureOrganization(orgId, orgId === DEFAULT_ORG_ID ? 'AcmeCorp SOC' : orgId);
+  const envAdminConfigured = orgId === DEFAULT_ORG_ID && Boolean(getEnvAdminEmail());
+  const adminExists = await hasAnyAdmin(orgId);
+  return {
+    needsAdminBootstrap: !adminExists,
+    envAdminConfigured,
+    firebaseProjectId,
+  };
+}
+
+/**
+ * Atomic, transaction-serialized one-time first-run SOC Administrator bootstrap.
+ * Uses PostgreSQL row-level locking (`SELECT ... FOR UPDATE`) on the organization row
+ * so concurrent bootstrap requests can NEVER both claim admin, and persists
+ * `bootstrap_locked = true` durably across restarts.
+ */
+export async function bootstrapFirstAdminWithFirebase(params: {
   token: VerifiedFirebaseToken;
   fullName?: unknown;
   orgId?: string;
-}): { ok: true; user: AuthUser } | { ok: false; status: number; error: string } {
+}): Promise<{ ok: true; user: AuthUser } | { ok: false; status: number; error: string }> {
   const orgId = params.orgId || DEFAULT_ORG_ID;
-  const org = ensureOrganization(orgId, orgId === DEFAULT_ORG_ID ? 'AcmeCorp SOC' : orgId);
 
   if (!params.token.emailVerified) {
-    recordAuditEvent({
+    await recordAuditEvent({
       orgId,
       actorEmail: params.token.email,
       actorRole: 'anonymous',
@@ -298,14 +430,15 @@ export function bootstrapFirstAdminWithFirebase(params: {
 
   const envAdminEmail = getEnvAdminEmail();
   if (orgId === DEFAULT_ORG_ID && envAdminEmail && params.token.email !== envAdminEmail) {
-    recordAuditEvent({
+    await recordAuditEvent({
       orgId,
       actorEmail: params.token.email,
       actorRole: 'anonymous',
       action: 'ADMIN_BOOTSTRAP',
       target: params.token.email,
       outcome: 'DENY',
-      details: 'Blocked admin bootstrap attempt because SOC_ADMIN_EMAIL is configured for a different address.',
+      details:
+        'Blocked admin bootstrap attempt because SOC_ADMIN_EMAIL is configured for a different address.',
     });
     return {
       ok: false,
@@ -314,499 +447,717 @@ export function bootstrapFirstAdminWithFirebase(params: {
     };
   }
 
-  if (org.bootstrapLocked || hasAnyAdmin(orgId)) {
-    // Allow env-configured admin on first sign-in even when envAdminConfigured caused hasAnyAdmin to be true
-    const allowEnvInitialClaim =
-      orgId === DEFAULT_ORG_ID &&
-      Boolean(envAdminEmail) &&
-      params.token.email === envAdminEmail &&
-      !org.bootstrapLocked;
+  try {
+    const db = getDb();
+    await ensureOrganization(orgId, orgId === DEFAULT_ORG_ID ? 'AcmeCorp SOC' : orgId);
 
-    if (!allowEnvInitialClaim) {
-      recordAuditEvent({
-        orgId,
-        actorEmail: params.token.email,
-        actorRole: usersByUid.get(params.token.uid)?.role ?? 'anonymous',
-        action: 'ADMIN_BOOTSTRAP',
-        target: params.token.email,
-        outcome: 'DENY',
-        details: 'Blocked duplicate first-run admin bootstrap attempt (bootstrap permanently locked).',
-      });
-      return {
-        ok: false,
-        status: 409,
-        error:
-          'Initial SOC Administrator has already been claimed. Subsequent registrations receive Tier-1 Analyst access.',
-      };
-    }
-  }
+    return await db.transaction(async (tx) => {
+      // Lock the organization row exclusively for the duration of the bootstrap transaction
+      const [lockedOrg] = await tx
+        .select()
+        .from(organizations)
+        .where(eq(organizations.id, orgId))
+        .for('update');
 
-  const now = new Date().toISOString();
-  const fullName = deriveDisplayName(params.token, params.fullName);
-  const existing = usersByUid.get(params.token.uid);
-
-  const adminRecord: StoredUser = existing
-    ? {
-        ...existing,
-        fullName,
-        email: params.token.email,
-        emailVerified: true,
-        role: 'soc_admin',
-        status: 'active',
-        lastLoginAt: now,
-        isEnvManaged: Boolean(envAdminEmail && params.token.email === envAdminEmail),
+      if (!lockedOrg) {
+        return { ok: false as const, status: 500, error: 'Organization record unavailable.' };
       }
-    : {
-        id: params.token.uid,
-        uid: params.token.uid,
+
+      const [existingAdmin] = await tx
+        .select({ uid: users.uid })
+        .from(users)
+        .where(and(eq(users.orgId, orgId), eq(users.role, 'soc_admin')))
+        .limit(1);
+
+      const [existingCaller] = await tx
+        .select()
+        .from(users)
+        .where(eq(users.uid, params.token.uid))
+        .limit(1);
+
+      const allowEnvInitialClaim =
+        orgId === DEFAULT_ORG_ID &&
+        Boolean(envAdminEmail) &&
+        params.token.email === envAdminEmail &&
+        !lockedOrg.bootstrapLocked;
+
+      if ((lockedOrg.bootstrapLocked || Boolean(existingAdmin)) && !allowEnvInitialClaim) {
+        await tx.insert(auditLogs).values({
+          id: crypto.randomUUID(),
+          orgId,
+          actorEmail: params.token.email,
+          actorRole: existingCaller?.role ?? 'anonymous',
+          action: 'ADMIN_BOOTSTRAP',
+          target: params.token.email,
+          outcome: 'DENY',
+          details:
+            'Blocked duplicate first-run admin bootstrap attempt (bootstrap permanently locked in PostgreSQL).',
+        });
+        return {
+          ok: false as const,
+          status: 409,
+          error:
+            'Initial SOC Administrator has already been claimed. Subsequent registrations receive Tier-1 Analyst access.',
+        };
+      }
+
+      const now = new Date();
+      const fullName = deriveDisplayName(params.token, params.fullName);
+      const isEnvManaged = Boolean(
+        orgId === DEFAULT_ORG_ID && envAdminEmail && params.token.email === envAdminEmail
+      );
+
+      // Atomically claim the bootstrap lock only if still unlocked
+      const [claimedOrg] = await tx
+        .update(organizations)
+        .set({
+          bootstrapLocked: true,
+          bootstrapClaimedByUid: params.token.uid,
+          bootstrapClaimedAt: now,
+          updatedAt: now,
+        })
+        .where(and(eq(organizations.id, orgId), eq(organizations.bootstrapLocked, false)))
+        .returning({ id: organizations.id });
+
+      if (!claimedOrg) {
+        return {
+          ok: false as const,
+          status: 409,
+          error:
+            'Initial SOC Administrator has already been claimed. Subsequent registrations receive Tier-1 Analyst access.',
+        };
+      }
+
+      const [adminRow] = await tx
+        .insert(users)
+        .values({
+          uid: params.token.uid,
+          orgId,
+          fullName,
+          email: params.token.email,
+          emailVerified: true,
+          role: 'soc_admin',
+          status: 'active',
+          revokedAfterSec: 0,
+          isEnvManaged,
+          createdAt: now,
+          lastLoginAt: now,
+        })
+        .onConflictDoUpdate({
+          target: users.uid,
+          set: {
+            fullName,
+            email: params.token.email,
+            emailVerified: true,
+            role: 'soc_admin',
+            status: 'active',
+            lastLoginAt: now,
+            isEnvManaged,
+          },
+        })
+        .returning();
+
+      await tx.insert(auditLogs).values({
+        id: crypto.randomUUID(),
         orgId,
-        fullName,
-        email: params.token.email,
-        emailVerified: true,
-        role: 'soc_admin',
-        status: 'active',
-        createdAt: now,
-        lastLoginAt: now,
-        revokedAfterSec: 0,
-        isEnvManaged: Boolean(envAdminEmail && params.token.email === envAdminEmail),
-      };
+        actorEmail: adminRow.email,
+        actorRole: 'soc_admin',
+        action: 'ADMIN_BOOTSTRAP',
+        target: adminRow.email,
+        outcome: 'ALLOW',
+        details:
+          'Initial SOC Administrator claimed atomically via verified Firebase Auth identity; bootstrap permanently locked.',
+      });
 
-  usersByUid.set(adminRecord.uid, adminRecord);
-  org.bootstrapLocked = true;
-
-  recordAuditEvent({
-    orgId,
-    actorEmail: adminRecord.email,
-    actorRole: 'soc_admin',
-    action: 'ADMIN_BOOTSTRAP',
-    target: adminRecord.email,
-    outcome: 'ALLOW',
-    details: 'Initial SOC Administrator claimed via verified Firebase Auth identity; bootstrap locked.',
-  });
-
-  return { ok: true, user: toAuthUser(adminRecord) };
+      return { ok: true as const, user: toAuthUser(adminRow) };
+    });
+  } catch (error) {
+    wrapDbError('bootstrapFirstAdminWithFirebase', error);
+  }
 }
 
 /**
- * Syncs an authenticated Firebase user into the server-side RBAC store.
+ * Syncs an authenticated Firebase user into PostgreSQL.
  * PRINCIPLE OF LEAST PRIVILEGE:
- * - Never trusts any role sent by the frontend.
- * - Newly registered users ALWAYS receive 'tier1_analyst' (unless explicitly matching
+ * - Never trusts any role or orgId sent by the frontend.
+ * - Newly registered users ALWAYS receive 'tier1_analyst' (unless matching
  *   server-side SOC_ADMIN_EMAIL env var with verified email).
  */
-export function syncAuthenticatedFirebaseUser(params: {
+export async function syncAuthenticatedFirebaseUser(params: {
   token: VerifiedFirebaseToken;
   fullName?: unknown;
   orgId?: string;
-}): { ok: true; user: AuthUser; created: boolean } | { ok: false; status: number; error: string } {
+}): Promise<
+  { ok: true; user: AuthUser; created: boolean } | { ok: false; status: number; error: string }
+> {
   const orgId = params.orgId || DEFAULT_ORG_ID;
-  const org = ensureOrganization(orgId, orgId === DEFAULT_ORG_ID ? 'AcmeCorp SOC' : orgId);
-  const now = new Date().toISOString();
 
-  const existing = usersByUid.get(params.token.uid);
-  if (existing) {
-    if (existing.status !== 'active') {
-      recordAuditEvent({
-        orgId: existing.orgId,
-        actorEmail: existing.email,
-        actorRole: existing.role,
-        action: 'USER_LOGIN',
-        target: existing.email,
-        outcome: 'DENY',
-        details: 'Sign-in rejected because user account is suspended.',
-      });
-      return {
-        ok: false,
-        status: 403,
-        error: 'This account has been suspended by a SOC Administrator.',
-      };
-    }
-
-    existing.email = params.token.email;
-    existing.emailVerified = params.token.emailVerified;
-    existing.lastLoginAt = now;
-    if (typeof params.fullName === 'string' && params.fullName.trim().length >= 2) {
-      existing.fullName = params.fullName.trim().slice(0, 80);
-    }
-
-    // If SOC_ADMIN_EMAIL is explicitly configured and verified, enforce env admin role
+  try {
+    const db = getDb();
+    await ensureOrganization(orgId, orgId === DEFAULT_ORG_ID ? 'AcmeCorp SOC' : orgId);
+    const now = new Date();
     const envAdminEmail = getEnvAdminEmail();
-    if (
-      existing.orgId === DEFAULT_ORG_ID &&
-      envAdminEmail &&
-      existing.email === envAdminEmail &&
-      existing.emailVerified
-    ) {
-      existing.role = 'soc_admin';
-      existing.isEnvManaged = true;
-      org.bootstrapLocked = true;
+
+    const [existing] = await db
+      .select()
+      .from(users)
+      .where(eq(users.uid, params.token.uid))
+      .limit(1);
+
+    if (existing) {
+      if (existing.status !== 'active') {
+        await recordAuditEvent({
+          orgId: existing.orgId,
+          actorEmail: existing.email,
+          actorRole: existing.role,
+          action: 'USER_LOGIN',
+          target: existing.email,
+          outcome: 'DENY',
+          details: 'Sign-in rejected because user account is suspended.',
+        });
+        return {
+          ok: false,
+          status: 403,
+          error: 'This account has been suspended by a SOC Administrator.',
+        };
+      }
+
+      if (existing.revokedAfterSec > 0 && params.token.iat <= existing.revokedAfterSec) {
+        return {
+          ok: false,
+          status: 401,
+          error: 'Session token was revoked after sign-out. Please sign in again.',
+        };
+      }
+
+      const nextFullName =
+        typeof params.fullName === 'string' && params.fullName.trim().length >= 2
+          ? params.fullName.trim().slice(0, 80)
+          : existing.fullName;
+
+      const enforceEnvAdmin =
+        existing.orgId === DEFAULT_ORG_ID &&
+        Boolean(envAdminEmail) &&
+        params.token.email === envAdminEmail &&
+        params.token.emailVerified;
+
+      const nextRole: UserRole = enforceEnvAdmin ? 'soc_admin' : existing.role;
+      const nextEnvManaged = enforceEnvAdmin ? true : existing.isEnvManaged;
+
+      const [updated] = await db
+        .update(users)
+        .set({
+          email: params.token.email,
+          emailVerified: params.token.emailVerified,
+          fullName: nextFullName,
+          role: nextRole,
+          isEnvManaged: nextEnvManaged,
+          lastLoginAt: now,
+        })
+        .where(eq(users.uid, existing.uid))
+        .returning();
+
+      if (enforceEnvAdmin) {
+        await db
+          .update(organizations)
+          .set({ bootstrapLocked: true, updatedAt: now })
+          .where(eq(organizations.id, DEFAULT_ORG_ID));
+      }
+
+      await recordAuditEvent({
+        orgId: updated.orgId,
+        actorEmail: updated.email,
+        actorRole: updated.role,
+        action: 'USER_LOGIN',
+        target: updated.email,
+        outcome: 'ALLOW',
+        details: `Authenticated via Firebase (${params.token.signInProvider || 'firebase'}) with ${updated.role} role.`,
+      });
+
+      return { ok: true, user: toAuthUser(updated), created: false };
     }
 
-    recordAuditEvent({
-      orgId: existing.orgId,
-      actorEmail: existing.email,
-      actorRole: existing.role,
-      action: 'USER_LOGIN',
-      target: existing.email,
+    const isEnvAdmin =
+      orgId === DEFAULT_ORG_ID &&
+      Boolean(envAdminEmail) &&
+      params.token.email === envAdminEmail &&
+      params.token.emailVerified;
+
+    const assignedRole: UserRole = isEnvAdmin ? 'soc_admin' : 'tier1_analyst';
+
+    // Concurrent-safe upsert with onConflictDoNothing + fallback select
+    const inserted = await db
+      .insert(users)
+      .values({
+        uid: params.token.uid,
+        orgId,
+        fullName: deriveDisplayName(params.token, params.fullName),
+        email: params.token.email,
+        emailVerified: params.token.emailVerified,
+        role: assignedRole,
+        status: 'active',
+        revokedAfterSec: 0,
+        isEnvManaged: isEnvAdmin,
+        createdAt: now,
+        lastLoginAt: now,
+      })
+      .onConflictDoNothing({ target: users.uid })
+      .returning();
+
+    let createdRow = inserted[0];
+    let wasCreated = true;
+
+    if (!createdRow) {
+      wasCreated = false;
+      const [concurrentRow] = await db
+        .select()
+        .from(users)
+        .where(eq(users.uid, params.token.uid))
+        .limit(1);
+      if (!concurrentRow) {
+        return { ok: false, status: 500, error: 'Failed to synchronize user profile.' };
+      }
+      createdRow = concurrentRow;
+    }
+
+    if (isEnvAdmin) {
+      await db
+        .update(organizations)
+        .set({
+          bootstrapLocked: true,
+          bootstrapClaimedByUid: createdRow.uid,
+          bootstrapClaimedAt: now,
+          updatedAt: now,
+        })
+        .where(eq(organizations.id, DEFAULT_ORG_ID));
+    }
+
+    await recordAuditEvent({
+      orgId: createdRow.orgId,
+      actorEmail: createdRow.email,
+      actorRole: createdRow.role,
+      action: wasCreated ? 'USER_SIGNUP' : 'USER_LOGIN',
+      target: createdRow.email,
       outcome: 'ALLOW',
-      details: `Authenticated via Firebase (${params.token.signInProvider || 'firebase'}) with ${existing.role} role.`,
+      details: isEnvAdmin
+        ? 'Provisioned environment-configured SOC Administrator via Firebase Auth.'
+        : 'Self-registered Firebase user provisioned with default least-privilege Tier-1 Analyst role.',
     });
 
-    return { ok: true, user: toAuthUser(existing), created: false };
+    return { ok: true, user: toAuthUser(createdRow), created: wasCreated };
+  } catch (error) {
+    wrapDbError('syncAuthenticatedFirebaseUser', error);
   }
+}
 
-  const envAdminEmail = getEnvAdminEmail();
-  const isEnvAdmin =
-    orgId === DEFAULT_ORG_ID &&
-    Boolean(envAdminEmail) &&
-    params.token.email === envAdminEmail &&
-    params.token.emailVerified;
-
-  const assignedRole: UserRole = isEnvAdmin ? 'soc_admin' : 'tier1_analyst';
-  if (isEnvAdmin) {
-    org.bootstrapLocked = true;
+export async function getUserByUid(uid: string): Promise<AuthUser | null> {
+  try {
+    const db = getDb();
+    const [record] = await db.select().from(users).where(eq(users.uid, uid)).limit(1);
+    return record ? toAuthUser(record) : null;
+  } catch (error) {
+    wrapDbError('getUserByUid', error);
   }
-
-  const newUser: StoredUser = {
-    id: params.token.uid,
-    uid: params.token.uid,
-    orgId,
-    fullName: deriveDisplayName(params.token, params.fullName),
-    email: params.token.email,
-    emailVerified: params.token.emailVerified,
-    role: assignedRole,
-    status: 'active',
-    createdAt: now,
-    lastLoginAt: now,
-    revokedAfterSec: 0,
-    isEnvManaged: isEnvAdmin,
-  };
-
-  usersByUid.set(newUser.uid, newUser);
-
-  recordAuditEvent({
-    orgId,
-    actorEmail: newUser.email,
-    actorRole: assignedRole,
-    action: 'USER_SIGNUP',
-    target: newUser.email,
-    outcome: 'ALLOW',
-    details: isEnvAdmin
-      ? 'Provisioned environment-configured SOC Administrator via Firebase Auth.'
-      : 'Self-registered Firebase user provisioned with default least-privilege Tier-1 Analyst role.',
-  });
-
-  return { ok: true, user: toAuthUser(newUser), created: true };
 }
 
-export function getUserByUid(uid: string): AuthUser | null {
-  const record = usersByUid.get(uid);
-  return record ? toAuthUser(record) : null;
-}
-
-export function listUsersForOrg(orgId: string): AdminUserRecord[] {
-  return Array.from(usersByUid.values())
-    .filter((u) => u.orgId === orgId)
-    .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-    .map(toAdminUserRecord);
-}
-
-function countActiveAdminsInOrg(orgId: string): number {
-  let count = 0;
-  for (const user of usersByUid.values()) {
-    if (user.orgId === orgId && user.role === 'soc_admin' && user.status === 'active') {
-      count += 1;
-    }
+export async function listUsersForOrg(orgId: string): Promise<AdminUserRecord[]> {
+  try {
+    const db = getDb();
+    const rows = await db
+      .select()
+      .from(users)
+      .where(eq(users.orgId, orgId))
+      .orderBy(users.createdAt);
+    return rows.map(toAdminUserRecord);
+  } catch (error) {
+    wrapDbError('listUsersForOrg', error);
   }
-  return count;
 }
 
-export function updateUserRole(params: {
+export async function updateUserRole(params: {
   actor: AuthUser;
   targetUid: string;
   newRole: unknown;
-}): { ok: true; user: AdminUserRecord } | { ok: false; status: number; error: string } {
+}): Promise<{ ok: true; user: AdminUserRecord } | { ok: false; status: number; error: string }> {
   if (typeof params.newRole !== 'string' || !VALID_ROLES.has(params.newRole as UserRole)) {
     return { ok: false, status: 400, error: 'Invalid target role.' };
   }
 
-  const target = usersByUid.get(params.targetUid);
-  if (!target) {
-    return { ok: false, status: 404, error: 'User account not found.' };
-  }
+  try {
+    const db = getDb();
+    return await db.transaction(async (tx) => {
+      const [target] = await tx
+        .select()
+        .from(users)
+        .where(eq(users.uid, params.targetUid))
+        .for('update');
 
-  // Enforce strict organization isolation
-  if (target.orgId !== params.actor.orgId) {
-    recordAuditEvent({
-      orgId: params.actor.orgId,
-      actorEmail: params.actor.email,
-      actorRole: params.actor.role,
-      action: 'CROSS_ORG_ROLE_CHANGE',
-      target: target.email,
-      outcome: 'DENY',
-      details: `Blocked cross-organization role modification targeting user in ${target.orgId}.`,
+      if (!target) {
+        return { ok: false as const, status: 404, error: 'User account not found.' };
+      }
+
+      if (target.orgId !== params.actor.orgId) {
+        await tx.insert(auditLogs).values({
+          id: crypto.randomUUID(),
+          orgId: params.actor.orgId,
+          actorEmail: params.actor.email,
+          actorRole: params.actor.role,
+          action: 'CROSS_ORG_ROLE_CHANGE',
+          target: target.email,
+          outcome: 'DENY',
+          details: `Blocked cross-organization role modification targeting user in ${target.orgId}.`,
+        });
+        return {
+          ok: false as const,
+          status: 403,
+          error: 'Cross-organization access denied.',
+        };
+      }
+
+      const nextRole = params.newRole as UserRole;
+      if (target.isEnvManaged && nextRole !== 'soc_admin') {
+        return {
+          ok: false as const,
+          status: 400,
+          error: 'The environment-configured SOC Admin account cannot be demoted.',
+        };
+      }
+
+      if (target.role === 'soc_admin' && nextRole !== 'soc_admin') {
+        const activeAdmins = await tx
+          .select({ uid: users.uid })
+          .from(users)
+          .where(
+            and(
+              eq(users.orgId, target.orgId),
+              eq(users.role, 'soc_admin'),
+              eq(users.status, 'active')
+            )
+          );
+        if (activeAdmins.length <= 1) {
+          return {
+            ok: false as const,
+            status: 400,
+            error: 'Cannot demote the last active SOC Administrator in this organization.',
+          };
+        }
+      }
+
+      const previousRole = target.role;
+      const [updated] = await tx
+        .update(users)
+        .set({ role: nextRole })
+        .where(eq(users.uid, target.uid))
+        .returning();
+
+      await tx.insert(auditLogs).values({
+        id: crypto.randomUUID(),
+        orgId: params.actor.orgId,
+        actorEmail: params.actor.email,
+        actorRole: params.actor.role,
+        action: 'ROLE_UPDATED',
+        target: target.email,
+        outcome: 'ALLOW',
+        details: `Changed role from ${previousRole} to ${nextRole}.`,
+      });
+
+      return { ok: true as const, user: toAdminUserRecord(updated) };
     });
-    return {
-      ok: false,
-      status: 403,
-      error: 'Cross-organization access denied.',
-    };
+  } catch (error) {
+    wrapDbError('updateUserRole', error);
   }
-
-  const nextRole = params.newRole as UserRole;
-  if (target.isEnvManaged && nextRole !== 'soc_admin') {
-    return {
-      ok: false,
-      status: 400,
-      error: 'The environment-configured SOC Admin account cannot be demoted.',
-    };
-  }
-
-  if (
-    target.role === 'soc_admin' &&
-    nextRole !== 'soc_admin' &&
-    countActiveAdminsInOrg(target.orgId) <= 1
-  ) {
-    return {
-      ok: false,
-      status: 400,
-      error: 'Cannot demote the last active SOC Administrator in this organization.',
-    };
-  }
-
-  const previousRole = target.role;
-  target.role = nextRole;
-
-  recordAuditEvent({
-    orgId: params.actor.orgId,
-    actorEmail: params.actor.email,
-    actorRole: params.actor.role,
-    action: 'ROLE_UPDATED',
-    target: target.email,
-    outcome: 'ALLOW',
-    details: `Changed role from ${previousRole} to ${nextRole}.`,
-  });
-
-  return { ok: true, user: toAdminUserRecord(target) };
 }
 
-export function updateUserStatus(params: {
+export async function updateUserStatus(params: {
   actor: AuthUser;
   targetUid: string;
   newStatus: unknown;
-}): { ok: true; user: AdminUserRecord } | { ok: false; status: number; error: string } {
+}): Promise<{ ok: true; user: AdminUserRecord } | { ok: false; status: number; error: string }> {
   if (params.newStatus !== 'active' && params.newStatus !== 'suspended') {
     return { ok: false, status: 400, error: 'Status must be "active" or "suspended".' };
   }
+  const nextStatus: 'active' | 'suspended' = params.newStatus;
 
-  const target = usersByUid.get(params.targetUid);
-  if (!target) {
-    return { ok: false, status: 404, error: 'User account not found.' };
-  }
+  try {
+    const db = getDb();
+    return await db.transaction(async (tx) => {
+      const [target] = await tx
+        .select()
+        .from(users)
+        .where(eq(users.uid, params.targetUid))
+        .for('update');
 
-  if (target.orgId !== params.actor.orgId) {
-    recordAuditEvent({
-      orgId: params.actor.orgId,
-      actorEmail: params.actor.email,
-      actorRole: params.actor.role,
-      action: 'CROSS_ORG_STATUS_CHANGE',
-      target: target.email,
-      outcome: 'DENY',
-      details: `Blocked cross-organization status modification targeting user in ${target.orgId}.`,
+      if (!target) {
+        return { ok: false as const, status: 404, error: 'User account not found.' };
+      }
+
+      if (target.orgId !== params.actor.orgId) {
+        await tx.insert(auditLogs).values({
+          id: crypto.randomUUID(),
+          orgId: params.actor.orgId,
+          actorEmail: params.actor.email,
+          actorRole: params.actor.role,
+          action: 'CROSS_ORG_STATUS_CHANGE',
+          target: target.email,
+          outcome: 'DENY',
+          details: `Blocked cross-organization status modification targeting user in ${target.orgId}.`,
+        });
+        return {
+          ok: false as const,
+          status: 403,
+          error: 'Cross-organization access denied.',
+        };
+      }
+
+      if (target.uid === params.actor.uid && nextStatus === 'suspended') {
+        return {
+          ok: false as const,
+          status: 400,
+          error: 'You cannot suspend your own active admin account.',
+        };
+      }
+
+      if (target.isEnvManaged && nextStatus === 'suspended') {
+        return {
+          ok: false as const,
+          status: 400,
+          error: 'The environment-configured SOC Admin account cannot be suspended.',
+        };
+      }
+
+      if (target.role === 'soc_admin' && nextStatus === 'suspended') {
+        const activeAdmins = await tx
+          .select({ uid: users.uid })
+          .from(users)
+          .where(
+            and(
+              eq(users.orgId, target.orgId),
+              eq(users.role, 'soc_admin'),
+              eq(users.status, 'active')
+            )
+          );
+        if (activeAdmins.length <= 1) {
+          return {
+            ok: false as const,
+            status: 400,
+            error: 'Cannot suspend the last active SOC Administrator.',
+          };
+        }
+      }
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const [updated] = await tx
+        .update(users)
+        .set({
+          status: nextStatus,
+          ...(nextStatus === 'suspended' ? { revokedAfterSec: nowSec } : {}),
+        })
+        .where(eq(users.uid, target.uid))
+        .returning();
+
+      await tx.insert(auditLogs).values({
+        id: crypto.randomUUID(),
+        orgId: params.actor.orgId,
+        actorEmail: params.actor.email,
+        actorRole: params.actor.role,
+        action: nextStatus === 'suspended' ? 'USER_SUSPENDED' : 'USER_REACTIVATED',
+        target: target.email,
+        outcome: 'ALLOW',
+        details: `Account status set to ${nextStatus}${nextStatus === 'suspended' ? ' and active sessions revoked' : ''}.`,
+      });
+
+      return { ok: true as const, user: toAdminUserRecord(updated) };
     });
-    return {
-      ok: false,
-      status: 403,
-      error: 'Cross-organization access denied.',
-    };
+  } catch (error) {
+    wrapDbError('updateUserStatus', error);
   }
-
-  if (target.uid === params.actor.uid && params.newStatus === 'suspended') {
-    return { ok: false, status: 400, error: 'You cannot suspend your own active admin account.' };
-  }
-
-  if (target.isEnvManaged && params.newStatus === 'suspended') {
-    return {
-      ok: false,
-      status: 400,
-      error: 'The environment-configured SOC Admin account cannot be suspended.',
-    };
-  }
-
-  if (
-    target.role === 'soc_admin' &&
-    params.newStatus === 'suspended' &&
-    countActiveAdminsInOrg(target.orgId) <= 1
-  ) {
-    return {
-      ok: false,
-      status: 400,
-      error: 'Cannot suspend the last active SOC Administrator.',
-    };
-  }
-
-  target.status = params.newStatus;
-  if (params.newStatus === 'suspended') {
-    revokeUserSessions(target.uid);
-  }
-
-  recordAuditEvent({
-    orgId: params.actor.orgId,
-    actorEmail: params.actor.email,
-    actorRole: params.actor.role,
-    action: params.newStatus === 'suspended' ? 'USER_SUSPENDED' : 'USER_REACTIVATED',
-    target: target.email,
-    outcome: 'ALLOW',
-    details: `Account status set to ${params.newStatus}${params.newStatus === 'suspended' ? ' and active sessions revoked' : ''}.`,
-  });
-
-  return { ok: true, user: toAdminUserRecord(target) };
 }
 
-export function getOrgContextForOrg(orgId: string): OrganizationContext {
-  const org = ensureOrganization(orgId, orgId === DEFAULT_ORG_ID ? 'AcmeCorp SOC' : orgId);
-  return {
-    ...org.context,
-    vipExecutives: org.context.vipExecutives.map((v) => ({ ...v })),
-  };
+export async function getOrgContextForOrg(orgId: string): Promise<OrganizationContext> {
+  const org = await ensureOrganization(orgId, orgId === DEFAULT_ORG_ID ? 'AcmeCorp SOC' : orgId);
+  return toOrgContext(org);
 }
 
-export function setOrgContextForOrg(
+export async function setOrgContextForOrg(
   orgId: string,
   next: OrganizationContext,
   actor: AuthUser
-): OrganizationContext {
-  const org = ensureOrganization(orgId, orgId === DEFAULT_ORG_ID ? 'AcmeCorp SOC' : orgId);
-  org.context = {
-    companyDomain: next.companyDomain,
-    targetDepartment: next.targetDepartment,
-    vipExecutives: next.vipExecutives.map((v) => ({ ...v })),
-  };
+): Promise<OrganizationContext> {
+  try {
+    const db = getDb();
+    await ensureOrganization(orgId, orgId === DEFAULT_ORG_ID ? 'AcmeCorp SOC' : orgId);
+    const [updated] = await db
+      .update(organizations)
+      .set({
+        companyDomain: next.companyDomain,
+        targetDepartment: next.targetDepartment,
+        vipExecutives: next.vipExecutives.map((v) => ({ ...v })),
+        updatedAt: new Date(),
+      })
+      .where(eq(organizations.id, orgId))
+      .returning();
 
-  recordAuditEvent({
-    orgId,
-    actorEmail: actor.email,
-    actorRole: actor.role,
-    action: 'ORG_CONTEXT_UPDATED',
-    target: org.context.companyDomain,
-    outcome: 'ALLOW',
-    details: `Updated org domain (${org.context.companyDomain}) and ${org.context.vipExecutives.length} VIP executives.`,
-  });
+    await recordAuditEvent({
+      orgId,
+      actorEmail: actor.email,
+      actorRole: actor.role,
+      action: 'ORG_CONTEXT_UPDATED',
+      target: updated.companyDomain,
+      outcome: 'ALLOW',
+      details: `Updated org domain (${updated.companyDomain}) and ${updated.vipExecutives.length} VIP executives.`,
+    });
 
-  return getOrgContextForOrg(orgId);
+    return toOrgContext(updated);
+  } catch (error) {
+    wrapDbError('setOrgContextForOrg', error);
+  }
 }
 
-// --- Case-Level & Organization-Level Isolated SOC Case Store ---
+// --- Case-Level & Organization-Level Isolated Persistent SOC Case Store ---
 
-export function saveSocCase(params: {
+export async function saveSocCase(params: {
   actor: AuthUser;
   headers: string;
   body: string;
   fileName?: string;
   report: TriageReport;
-}): SocCaseRecord {
-  const now = new Date().toISOString();
-  const record: SocCaseRecord = {
-    id: params.report.id,
-    orgId: params.actor.orgId,
-    ownerUid: params.actor.uid,
-    ownerEmail: params.actor.email,
-    label: params.report.subjectSummary || params.fileName || 'Reported Email Triage',
-    headers: params.headers,
-    body: params.body,
-    fileName: params.fileName,
-    report: params.report,
-    analystNotes: [],
-    createdAt: now,
-    updatedAt: now,
-  };
+}): Promise<SocCaseRecord> {
+  try {
+    const db = getDb();
+    const now = new Date();
+    const label = params.report.subjectSummary || params.fileName || 'Reported Email Triage';
 
-  casesById.set(record.id, record);
+    const [inserted] = await db
+      .insert(socCases)
+      .values({
+        id: params.report.id,
+        orgId: params.actor.orgId,
+        ownerUid: params.actor.uid,
+        ownerEmail: params.actor.email,
+        label,
+        headers: params.headers,
+        body: params.body,
+        fileName: params.fileName ?? null,
+        report: params.report,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .returning();
 
-  // Trim oldest cases per org if cap exceeded
-  const orgCases = Array.from(casesById.values())
-    .filter((c) => c.orgId === params.actor.orgId)
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  if (orgCases.length > MAX_CASES_PER_ORG) {
-    for (const stale of orgCases.slice(MAX_CASES_PER_ORG)) {
-      casesById.delete(stale.id);
-    }
+    return toSocCaseRecord(inserted, []);
+  } catch (error) {
+    wrapDbError('saveSocCase', error);
   }
-
-  return record;
 }
 
-export function listCasesForUser(user: AuthUser): SocCaseRecord[] {
-  const canReadOrgCases = roleHasPermission(user.role, 'cases:read_org');
-  return Array.from(casesById.values())
-    .filter((c) => {
-      if (c.orgId !== user.orgId) return false;
-      if (canReadOrgCases) return true;
-      return c.ownerUid === user.uid;
-    })
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-    .slice(0, 50)
-    .map((c) => ({
-      ...c,
-      report: filterReportForRole(c.report, user.role),
+export async function listCasesForUser(user: AuthUser): Promise<SocCaseRecord[]> {
+  try {
+    const db = getDb();
+    const canReadOrgCases = roleHasPermission(user.role, 'cases:read_org');
+
+    const rows = await db
+      .select()
+      .from(socCases)
+      .where(
+        canReadOrgCases
+          ? eq(socCases.orgId, user.orgId)
+          : and(eq(socCases.orgId, user.orgId), eq(socCases.ownerUid, user.uid))
+      )
+      .orderBy(desc(socCases.createdAt))
+      .limit(50);
+
+    if (rows.length === 0) return [];
+
+    const caseIds = rows.map((r) => r.id);
+    const noteRows = await db
+      .select()
+      .from(analystNotes)
+      .where(inArray(analystNotes.caseId, caseIds))
+      .orderBy(analystNotes.createdAt);
+
+    const notesByCase = new Map<string, AnalystNote[]>();
+    for (const nr of noteRows) {
+      const list = notesByCase.get(nr.caseId) ?? [];
+      list.push(toAnalystNote(nr));
+      notesByCase.set(nr.caseId, list);
+    }
+
+    return rows.map((row) => ({
+      ...toSocCaseRecord(row, notesByCase.get(row.id) ?? []),
+      report: filterReportForRole(row.report, user.role),
     }));
+  } catch (error) {
+    wrapDbError('listCasesForUser', error);
+  }
 }
 
-export function getCaseForUser(
+export async function getCaseForUser(
   caseId: string,
   user: AuthUser
-): { ok: true; record: SocCaseRecord } | { ok: false; status: number; error: string } {
-  const record = casesById.get(caseId);
-  if (!record) {
-    return { ok: false, status: 404, error: 'SOC case not found.' };
-  }
+): Promise<{ ok: true; record: SocCaseRecord } | { ok: false; status: number; error: string }> {
+  try {
+    const db = getDb();
+    const [row] = await db.select().from(socCases).where(eq(socCases.id, caseId)).limit(1);
 
-  if (record.orgId !== user.orgId) {
-    recordAuditEvent({
-      orgId: user.orgId,
-      actorEmail: user.email,
-      actorRole: user.role,
-      action: 'CROSS_ORG_CASE_ACCESS',
-      target: caseId,
-      outcome: 'DENY',
-      details: `Blocked cross-organization case access targeting org ${record.orgId}.`,
-    });
-    return { ok: false, status: 403, error: 'Cross-organization case access denied.' };
-  }
+    if (!row) {
+      return { ok: false, status: 404, error: 'SOC case not found.' };
+    }
 
-  const canReadOrgCases = roleHasPermission(user.role, 'cases:read_org');
-  if (!canReadOrgCases && record.ownerUid !== user.uid) {
-    recordAuditEvent({
-      orgId: user.orgId,
-      actorEmail: user.email,
-      actorRole: user.role,
-      action: 'CASE_ACCESS_DENIED',
-      target: caseId,
-      outcome: 'DENY',
-      details: 'Tier-1 Analyst blocked from reading another analyst case.',
-    });
+    if (row.orgId !== user.orgId) {
+      await recordAuditEvent({
+        orgId: user.orgId,
+        actorEmail: user.email,
+        actorRole: user.role,
+        action: 'CROSS_ORG_CASE_ACCESS',
+        target: caseId,
+        outcome: 'DENY',
+        details: `Blocked cross-organization case access targeting org ${row.orgId}.`,
+      });
+      return { ok: false, status: 403, error: 'Cross-organization case access denied.' };
+    }
+
+    const canReadOrgCases = roleHasPermission(user.role, 'cases:read_org');
+    if (!canReadOrgCases && row.ownerUid !== user.uid) {
+      await recordAuditEvent({
+        orgId: user.orgId,
+        actorEmail: user.email,
+        actorRole: user.role,
+        action: 'CASE_ACCESS_DENIED',
+        target: caseId,
+        outcome: 'DENY',
+        details: 'Tier-1 Analyst blocked from reading another analyst case.',
+      });
+      return {
+        ok: false,
+        status: 403,
+        error: 'Case-level isolation: you can only access cases assigned to your account.',
+      };
+    }
+
+    const noteRows = await db
+      .select()
+      .from(analystNotes)
+      .where(eq(analystNotes.caseId, row.id))
+      .orderBy(analystNotes.createdAt);
+
     return {
-      ok: false,
-      status: 403,
-      error: 'Case-level isolation: you can only access cases assigned to your account.',
+      ok: true,
+      record: {
+        ...toSocCaseRecord(row, noteRows.map(toAnalystNote)),
+        report: filterReportForRole(row.report, user.role),
+      },
     };
+  } catch (error) {
+    wrapDbError('getCaseForUser', error);
   }
-
-  return {
-    ok: true,
-    record: {
-      ...record,
-      report: filterReportForRole(record.report, user.role),
-    },
-  };
 }
 
-export function addAnalystNoteToCase(params: {
+export async function addAnalystNoteToCase(params: {
   caseId: string;
   actor: AuthUser;
   content: unknown;
-}): { ok: true; note: AnalystNote } | { ok: false; status: number; error: string } {
-  const access = getCaseForUser(params.caseId, params.actor);
+}): Promise<{ ok: true; note: AnalystNote } | { ok: false; status: number; error: string }> {
+  const access = await getCaseForUser(params.caseId, params.actor);
   if (!access.ok) return access;
 
   const text = typeof params.content === 'string' ? params.content.trim().slice(0, 2000) : '';
@@ -814,64 +1165,92 @@ export function addAnalystNoteToCase(params: {
     return { ok: false, status: 400, error: 'Analyst note cannot be empty.' };
   }
 
-  const stored = casesById.get(params.caseId)!;
-  const note: AnalystNote = {
-    id: crypto.randomUUID(),
-    authorUid: params.actor.uid,
-    authorEmail: params.actor.email,
-    authorRole: params.actor.role,
-    content: text,
-    createdAt: new Date().toISOString(),
-  };
+  try {
+    const db = getDb();
+    const now = new Date();
+    const [inserted] = await db
+      .insert(analystNotes)
+      .values({
+        id: crypto.randomUUID(),
+        caseId: params.caseId,
+        orgId: params.actor.orgId,
+        authorUid: params.actor.uid,
+        authorEmail: params.actor.email,
+        authorRole: params.actor.role,
+        content: text,
+        createdAt: now,
+      })
+      .returning();
 
-  stored.analystNotes.push(note);
-  stored.updatedAt = note.createdAt;
+    await db
+      .update(socCases)
+      .set({ updatedAt: now })
+      .where(eq(socCases.id, params.caseId));
 
-  recordAuditEvent({
-    orgId: params.actor.orgId,
-    actorEmail: params.actor.email,
-    actorRole: params.actor.role,
-    action: 'CASE_NOTE_ADDED',
-    target: params.caseId,
-    outcome: 'ALLOW',
-    details: `Added analyst note to case ${params.caseId.slice(0, 8)}.`,
-  });
+    await recordAuditEvent({
+      orgId: params.actor.orgId,
+      actorEmail: params.actor.email,
+      actorRole: params.actor.role,
+      action: 'CASE_NOTE_ADDED',
+      target: params.caseId,
+      outcome: 'ALLOW',
+      details: `Added analyst note to case ${params.caseId.slice(0, 8)}.`,
+    });
 
-  return { ok: true, note };
+    return { ok: true, note: toAnalystNote(inserted) };
+  } catch (error) {
+    wrapDbError('addAnalystNoteToCase', error);
+  }
 }
 
-export function deleteCaseForUser(
+export async function deleteCaseForUser(
   caseId: string,
   user: AuthUser
-): { ok: true } | { ok: false; status: number; error: string } {
-  const record = casesById.get(caseId);
-  if (!record) {
-    return { ok: false, status: 404, error: 'SOC case not found.' };
-  }
+): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
+  try {
+    const db = getDb();
+    const [record] = await db.select().from(socCases).where(eq(socCases.id, caseId)).limit(1);
+    if (!record) {
+      return { ok: false, status: 404, error: 'SOC case not found.' };
+    }
 
-  if (record.orgId !== user.orgId) {
-    recordAuditEvent({
+    if (record.orgId !== user.orgId) {
+      await recordAuditEvent({
+        orgId: user.orgId,
+        actorEmail: user.email,
+        actorRole: user.role,
+        action: 'CROSS_ORG_CASE_DELETE',
+        target: caseId,
+        outcome: 'DENY',
+        details: `Blocked cross-organization case deletion targeting org ${record.orgId}.`,
+      });
+      return { ok: false, status: 403, error: 'Cross-organization case access denied.' };
+    }
+
+    if (record.ownerUid !== user.uid && user.role !== 'soc_admin') {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Only the case owner or a SOC Administrator can delete this case.',
+      };
+    }
+
+    await db.delete(socCases).where(eq(socCases.id, caseId));
+
+    await recordAuditEvent({
       orgId: user.orgId,
       actorEmail: user.email,
       actorRole: user.role,
-      action: 'CROSS_ORG_CASE_DELETE',
+      action: 'CASE_DELETED',
       target: caseId,
-      outcome: 'DENY',
-      details: `Blocked cross-organization case deletion targeting org ${record.orgId}.`,
+      outcome: 'ALLOW',
+      details: `Deleted SOC case ${caseId.slice(0, 8)}.`,
     });
-    return { ok: false, status: 403, error: 'Cross-organization case access denied.' };
-  }
 
-  if (record.ownerUid !== user.uid && user.role !== 'soc_admin') {
-    return {
-      ok: false,
-      status: 403,
-      error: 'Only the case owner or a SOC Administrator can delete this case.',
-    };
+    return { ok: true };
+  } catch (error) {
+    wrapDbError('deleteCaseForUser', error);
   }
-
-  casesById.delete(caseId);
-  return { ok: true };
 }
 
 export function roleHasPermission(role: UserRole, permission: Permission): boolean {
@@ -880,7 +1259,7 @@ export function roleHasPermission(role: UserRole, permission: Permission): boole
 
 /**
  * Server-side Principle of Least Privilege response filter.
- * Strips raw SIEM hunt queries and executable containment commands for roles
+ * Strips raw SIEM hunt queries and containment/simulation templates for roles
  * that do not hold `siem:view` / `containment:commands` before leaving the server.
  */
 export function filterReportForRole(report: TriageReport, role: UserRole): TriageReport {
@@ -917,13 +1296,25 @@ export function filterReportForRole(report: TriageReport, role: UserRole): Triag
 }
 
 /**
- * Resets in-memory RBAC, organization, case, and revocation state for automated tests.
+ * Cleans up ONLY explicitly scoped test organizations and their child rows
+ * without ever touching production organizations or user records.
  */
-export function resetStoreForTesting(): void {
-  organizations.clear();
-  usersByUid.clear();
-  casesById.clear();
-  auditLog.length = 0;
-  revokedTokenHashes.clear();
-  seedDefaultOrg();
+export async function cleanupTestOrganizations(orgIds: string[], uids: string[] = []): Promise<void> {
+  if (orgIds.length === 0 && uids.length === 0) return;
+  for (const id of orgIds) {
+    if (!id.startsWith('org-test-')) {
+      throw new Error(`Refusing to clean up non-test organization "${id}".`);
+    }
+  }
+  const db = getDb();
+  if (uids.length > 0) {
+    await db.delete(revokedTokens).where(inArray(revokedTokens.uid, uids));
+  }
+  if (orgIds.length > 0) {
+    await db.delete(analystNotes).where(inArray(analystNotes.orgId, orgIds));
+    await db.delete(socCases).where(inArray(socCases.orgId, orgIds));
+    await db.delete(auditLogs).where(inArray(auditLogs.orgId, orgIds));
+    await db.delete(users).where(inArray(users.orgId, orgIds));
+    await db.delete(organizations).where(inArray(organizations.id, orgIds));
+  }
 }

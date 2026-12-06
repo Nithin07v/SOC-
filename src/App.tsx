@@ -93,6 +93,7 @@ export default function App() {
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
   const [pendingBootstrapClaim, setPendingBootstrapClaim] = useState(false);
+  const [serverConfigError, setServerConfigError] = useState<string | null>(null);
 
   const [orgContext, setOrgContext] = useState<OrganizationContext>(
     DEFAULT_ORGANIZATION_CONTEXT
@@ -156,8 +157,10 @@ export default function App() {
   }, []);
 
   const handleSyncComplete = useCallback((user: AuthUser) => {
+    setFirebaseUser(firebaseAuth.currentUser);
     setCurrentUser(user);
     setPendingBootstrapClaim(false);
+    setServerConfigError(null);
     setHistory(loadStoredHistory(user.uid));
     setReport(null);
     setError(null);
@@ -183,11 +186,15 @@ export default function App() {
           },
           body: JSON.stringify({ fullName: user.displayName || undefined }),
         });
-        if (res.ok) {
-          const data = (await res.json()) as { user?: AuthUser };
-          if (data.user) {
-            handleSyncComplete(data.user);
-          }
+        const data = (await res.json().catch(() => ({}))) as {
+          user?: AuthUser;
+          error?: string;
+          code?: string;
+        };
+        if (res.ok && data.user) {
+          handleSyncComplete(data.user);
+        } else if (data.code === 'CONFIG_ERROR' && data.error) {
+          setServerConfigError(data.error);
         }
       }
     },
@@ -228,6 +235,7 @@ export default function App() {
         if (res.ok) {
           const data = (await res.json()) as { user?: AuthUser };
           if (data.user) {
+            setServerConfigError(null);
             setCurrentUser(data.user);
             setHistory(loadStoredHistory(data.user.uid));
           }
@@ -235,6 +243,14 @@ export default function App() {
           // Suspended or revoked on server — sign out client cleanly
           await firebaseSignOut(firebaseAuth).catch(() => undefined);
           clearWorkspaceState();
+        } else {
+          const errData = (await res.json().catch(() => ({}))) as {
+            error?: string;
+            code?: string;
+          };
+          if (errData.code === 'CONFIG_ERROR' && errData.error) {
+            setServerConfigError(errData.error);
+          }
         }
       } catch {
         // Leave user at AuthPage if backend unreachable
@@ -684,13 +700,14 @@ export default function App() {
   }
 
   // Gate entire application behind Firebase Authentication + Email Verification
-  if (!currentUser || !firebaseUser?.emailVerified) {
+  if (!currentUser || !currentUser.emailVerified || !firebaseUser?.emailVerified) {
     return (
       <AuthPage
         pendingVerificationUser={
           firebaseUser && !firebaseUser.emailVerified ? firebaseUser : null
         }
         pendingBootstrapClaim={pendingBootstrapClaim}
+        serverConfigError={serverConfigError}
         onSyncComplete={handleSyncComplete}
         onVerificationRefreshed={handleVerificationRefreshed}
         onSignOutPending={handleSignOut}
