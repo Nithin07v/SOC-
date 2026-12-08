@@ -4,14 +4,17 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  ClipboardList,
   Copy,
   Download,
+  FileText,
   Globe,
   HelpCircle,
   Lock,
   MailCheck,
   MessageSquareText,
   RefreshCw,
+  Send,
   ShieldAlert,
   ShieldCheck,
   ShieldX,
@@ -19,20 +22,35 @@ import {
   XCircle,
 } from 'lucide-react';
 import { SAMPLE_EMAIL_PRESETS } from '../data/sampleEmails';
-import type {
-  AuthCheckStatus,
-  IoCSeverity,
-  SampleEmailPreset,
-  TriageReport,
-  VerdictType,
+import type { AnalystNote, AuditLogEntry } from '../types/auth';
+import {
+  CASE_LIFECYCLE_ORDER,
+  type AuthCheckStatus,
+  type CaseStatus,
+  type IoCSeverity,
+  type SampleEmailPreset,
+  type TriageReport,
+  type VerdictType,
 } from '../types/triage';
 import {
   buildStixBundle,
   defangIoCValue,
   defangNarrativeText,
 } from '../utils/defang';
+import {
+  build22SectionInvestigationReport,
+  render22SectionMarkdown,
+} from '../utils/investigationReport';
 import { RemediationPlaybookCard } from './RemediationPlaybookCard';
 import { SiemQueriesCard } from './SiemQueriesCard';
+
+const VALID_NEXT_TRANSITIONS: Record<CaseStatus, readonly CaseStatus[]> = {
+  NEW: ['IN_PROGRESS'],
+  IN_PROGRESS: ['ESCALATED', 'RESOLVED'],
+  ESCALATED: ['RESOLVED', 'IN_PROGRESS'],
+  RESOLVED: ['CLOSED', 'IN_PROGRESS'],
+  CLOSED: [],
+};
 
 interface TriageReportPanelProps {
   report: TriageReport | null;
@@ -43,6 +61,17 @@ interface TriageReportPanelProps {
   canViewSiem: boolean;
   canViewCommands: boolean;
   canExportStix: boolean;
+  isDemoMode?: boolean;
+  caseStatus?: CaseStatus;
+  assignedToEmail?: string | null;
+  analystNotes?: AnalystNote[];
+  auditHistory?: AuditLogEntry[];
+  workflowBusy?: boolean;
+  workflowError?: string | null;
+  onExportStix?: () => Promise<void> | void;
+  onExportReport?: (format: 'markdown' | 'json') => Promise<void> | void;
+  onTransitionCaseStatus?: (nextStatus: CaseStatus) => Promise<void>;
+  onAddAnalystNote?: (content: string) => Promise<void>;
   onRetry: () => void;
   onSelectSample: (preset: SampleEmailPreset) => void;
 }
@@ -85,11 +114,18 @@ const VERDICT_CONFIG: Record<
     textClass: 'text-emerald-400',
     Icon: ShieldCheck,
   },
+  INCONCLUSIVE: {
+    label: 'INCONCLUSIVE',
+    badgeClass: 'border-purple-500/40 bg-purple-500/15 text-purple-300',
+    barClass: 'bg-purple-500',
+    textClass: 'text-purple-400',
+    Icon: HelpCircle,
+  },
 };
 
 function AuthPill({ label, status }: { label: string; status: AuthCheckStatus }) {
   const isPass = status === 'PASS';
-  const isFail = status === 'FAIL' || status === 'SOFTFAIL';
+  const isFail = status === 'FAIL' || status === 'SOFTFAIL' || status === 'PERMERROR';
 
   const styleClass = isPass
     ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
@@ -136,10 +172,22 @@ export function TriageReportPanel({
   canViewSiem,
   canViewCommands,
   canExportStix,
+  isDemoMode = false,
+  caseStatus = 'NEW',
+  assignedToEmail = null,
+  analystNotes = [],
+  auditHistory = [],
+  workflowBusy = false,
+  workflowError = null,
+  onExportStix,
+  onExportReport,
+  onTransitionCaseStatus,
+  onAddAnalystNote,
   onRetry,
   onSelectSample,
 }: TriageReportPanelProps) {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [noteDraft, setNoteDraft] = useState('');
 
   const copyText = async (text: string, key: string) => {
     try {
@@ -153,19 +201,66 @@ export function TriageReportPanel({
     }
   };
 
-  const handleExportStix = () => {
-    if (!report) return;
-    const bundle = buildStixBundle(report);
-    const json = JSON.stringify(bundle, null, 2);
-    const blob = new Blob([json], { type: 'application/json' });
+  const triggerBrowserDownload = (content: string, filename: string, mimeType: string) => {
+    const blob = new Blob([content], { type: mimeType });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `soc-triage-stix-${report.verdict.toLowerCase()}-${report.id.slice(0, 8)}.json`;
+    a.download = filename;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
+  };
+
+  const handleExportStix = () => {
+    if (!report) return;
+    if (onExportStix) {
+      void onExportStix();
+      return;
+    }
+    const bundle = buildStixBundle(report, { caseId: report.id });
+    triggerBrowserDownload(
+      JSON.stringify(bundle, null, 2),
+      `stix-2.1-${report.verdict.toLowerCase()}-${report.id.slice(0, 8)}.json`,
+      'application/stix+json'
+    );
+  };
+
+  const handleExport22Section = (format: 'markdown' | 'json') => {
+    if (!report) return;
+    if (onExportReport) {
+      void onExportReport(format);
+      return;
+    }
+    const doc = build22SectionInvestigationReport({
+      caseId: report.id,
+      caseStatus,
+      report,
+      assignedToEmail,
+      analystNotes,
+      auditHistory,
+    });
+    if (format === 'markdown') {
+      triggerBrowserDownload(
+        render22SectionMarkdown(doc),
+        `soc-investigation-22sec-${report.id.slice(0, 8)}.md`,
+        'text/markdown'
+      );
+    } else {
+      triggerBrowserDownload(
+        JSON.stringify(doc, null, 2),
+        `soc-investigation-22sec-${report.id.slice(0, 8)}.json`,
+        'application/json'
+      );
+    }
+  };
+
+  const handleSubmitNote = async () => {
+    const trimmed = noteDraft.trim();
+    if (!trimmed || !onAddAnalystNote || workflowBusy || isDemoMode) return;
+    await onAddAnalystNote(trimmed);
+    setNoteDraft('');
   };
 
   if (isAnalyzing) {
@@ -374,6 +469,14 @@ export function TriageReportPanel({
                 <span>{verdictStyle.label}</span>
               </span>
 
+              {report.priority && report.severity && (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-[#1F2937] bg-[#0B0F19] px-3 py-1 font-mono text-xs font-semibold text-slate-200 whitespace-nowrap">
+                  <span>{report.priority}</span>
+                  <span className="text-slate-600" aria-hidden="true">·</span>
+                  <span>{report.severity}</span>
+                </span>
+              )}
+
               <span className="inline-flex items-center gap-1.5 rounded-full border border-[#1F2937] bg-[#0B0F19] px-3 py-1 font-mono text-xs font-semibold text-cyan-300 whitespace-nowrap">
                 <span>{report.mitreAttack.techniqueId}</span>
                 {report.mitreAttack.techniqueName &&
@@ -442,16 +545,43 @@ export function TriageReportPanel({
           </div>
         </div>
 
-        {/* Recommended Action Row */}
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-[#1F2937] pt-4">
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <span className="font-semibold text-slate-400">
-              Recommended Action:
-            </span>
-            <span className="inline-flex items-center rounded-full border border-cyan-500/35 bg-cyan-500/10 px-3 py-1 font-semibold text-cyan-200">
-              {defangNarrativeText(report.recommendedAction)}
-            </span>
+        {/* Recommended Action, Report Exports & Confidence Limitations Row */}
+        <div className="mt-4 space-y-2.5 border-t border-[#1F2937] pt-4">
+          <div className="flex flex-wrap items-center justify-between gap-2.5 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-slate-400">
+                Recommended Action:
+              </span>
+              <span className="inline-flex items-center rounded-full border border-cyan-500/35 bg-cyan-500/10 px-3 py-1 font-semibold text-cyan-200">
+                {defangNarrativeText(report.recommendedAction)}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => handleExport22Section('markdown')}
+                className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[#1F2937] bg-[#0B0F19] px-3 text-xs font-semibold text-slate-200 transition-colors hover:border-cyan-500/50 hover:text-cyan-300 whitespace-nowrap cursor-pointer"
+              >
+                <FileText className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
+                <span>22-Sec Report (MD)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleExport22Section('json')}
+                className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[#1F2937] bg-[#0B0F19] px-3 text-xs font-semibold text-slate-200 transition-colors hover:border-cyan-500/50 hover:text-cyan-300 whitespace-nowrap cursor-pointer"
+              >
+                <Download className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
+                <span>22-Sec JSON</span>
+              </button>
+            </div>
           </div>
+          {report.confidenceLimitations && (
+            <p className="text-xs leading-relaxed text-slate-400">
+              <span className="font-semibold text-slate-300">Confidence Limitations: </span>
+              {defangNarrativeText(report.confidenceLimitations)}
+            </p>
+          )}
         </div>
       </section>
 
@@ -475,6 +605,41 @@ export function TriageReportPanel({
             </li>
           ))}
         </ul>
+
+        {/* Evidence References & Investigation Gaps */}
+        {((report.evidenceReferences && report.evidenceReferences.length > 0) ||
+          (report.investigationGaps && report.investigationGaps.length > 0)) && (
+          <div className="mt-4 grid grid-cols-1 gap-4 border-t border-[#1F2937] pt-4 lg:grid-cols-2">
+            {report.evidenceReferences && report.evidenceReferences.length > 0 && (
+              <div className="rounded-lg border border-[#1F2937] bg-[#0B0F19] p-3.5">
+                <p className="text-xs font-semibold text-slate-200">
+                  Evidence References
+                </p>
+                <ul className="mt-2 space-y-1.5 text-xs leading-relaxed text-slate-300">
+                  {report.evidenceReferences.map((ref, idx) => (
+                    <li key={idx} className="break-words font-mono text-[11px] text-slate-300">
+                      • {defangNarrativeText(ref)}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {report.investigationGaps && report.investigationGaps.length > 0 && (
+              <div className="rounded-lg border border-amber-500/25 bg-amber-500/5 p-3.5">
+                <p className="text-xs font-semibold text-amber-200">
+                  Investigation Gaps &amp; Follow-Up Checks
+                </p>
+                <ul className="mt-2 space-y-1.5 text-xs leading-relaxed text-amber-100/90">
+                  {report.investigationGaps.map((gap, idx) => (
+                    <li key={idx} className="break-words">
+                      • {defangNarrativeText(gap)}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Google Search Grounding Verification */}
         <div className="mt-4 border-t border-[#1F2937] pt-4">
@@ -588,7 +753,7 @@ export function TriageReportPanel({
           </div>
         </div>
 
-        {/* Alignment Analysis & ESP Calibration Note */}
+        {/* Alignment Analysis, DMARC Policy, DKIM Verification Caveat, & Attachment Hashes */}
         <div className="mt-4 space-y-2.5 text-xs">
           <div className="flex flex-wrap items-baseline gap-2">
             <span className="font-semibold text-slate-300">
@@ -597,6 +762,38 @@ export function TriageReportPanel({
             <span className={`font-semibold ${alignmentMeta.className}`}>
               {alignmentMeta.text}
             </span>
+            {report.authForensics.dmarcPolicy && report.authForensics.dmarcPolicy !== 'unknown' && (
+              <>
+                <span className="text-slate-600" aria-hidden="true">·</span>
+                <span className="font-mono text-slate-300">
+                  DMARC p={report.authForensics.dmarcPolicy}
+                </span>
+              </>
+            )}
+            {typeof report.authForensics.spfAligned === 'boolean' && (
+              <>
+                <span className="text-slate-600" aria-hidden="true">·</span>
+                <span className="font-mono text-slate-400">
+                  SPF-Align: {report.authForensics.spfAligned ? 'YES' : 'NO'}
+                </span>
+              </>
+            )}
+            {typeof report.authForensics.dkimAligned === 'boolean' && (
+              <>
+                <span className="text-slate-600" aria-hidden="true">·</span>
+                <span className="font-mono text-slate-400">
+                  DKIM-Align: {report.authForensics.dkimAligned ? 'YES' : 'NO'}
+                </span>
+              </>
+            )}
+            {report.authForensics.receivedChain && report.authForensics.receivedChain.length > 0 && (
+              <>
+                <span className="text-slate-600" aria-hidden="true">·</span>
+                <span className="font-mono text-slate-400">
+                  Received Hops: {report.authForensics.receivedChain.length}
+                </span>
+              </>
+            )}
             <span className="text-slate-600" aria-hidden="true">
               ·
             </span>
@@ -605,12 +802,44 @@ export function TriageReportPanel({
             </span>
           </div>
 
+          {report.authForensics.dkimVerificationNote && (
+            <div className="rounded-lg border border-[#1F2937] bg-[#0B0F19] px-3.5 py-2 text-xs text-slate-300">
+              <span className="font-semibold text-slate-200">
+                DKIM Verification Scope:{' '}
+              </span>
+              {defangNarrativeText(report.authForensics.dkimVerificationNote)}
+            </div>
+          )}
+
           {report.authForensics.thirdPartyMailerNote && (
             <div className="rounded-lg border border-cyan-500/25 bg-cyan-500/5 px-3.5 py-2.5 text-xs text-cyan-100">
               <span className="font-semibold text-cyan-300">
                 Third-Party Mailer Calibration:{' '}
               </span>
               {defangNarrativeText(report.authForensics.thirdPartyMailerNote)}
+            </div>
+          )}
+
+          {report.authForensics.attachments && report.authForensics.attachments.length > 0 && (
+            <div className="rounded-lg border border-[#1F2937] bg-[#0B0F19] p-3">
+              <p className="text-[11px] font-semibold text-slate-300">
+                Passive Attachment Metadata ({report.authForensics.attachments.length}) — Hashed Only, Never Executed
+              </p>
+              <div className="mt-2 space-y-1.5">
+                {report.authForensics.attachments.map((att, idx) => (
+                  <div
+                    key={`${att.sha256}-${idx}`}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded border border-[#1F2937] bg-[#111827] px-2.5 py-1.5 font-mono text-[11px]"
+                  >
+                    <span className="text-slate-100 break-all">
+                      {att.filename} <span className="text-slate-400">({att.contentType}, {att.sizeBytes} B)</span>
+                    </span>
+                    <span className="text-cyan-300 break-all select-all">
+                      SHA-256: {att.sha256}
+                    </span>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
         </div>
@@ -683,12 +912,12 @@ export function TriageReportPanel({
                 className="inline-flex h-8 items-center gap-1.5 rounded-full border border-cyan-500/40 bg-cyan-500/10 px-3.5 text-xs font-semibold text-cyan-300 transition-colors hover:bg-cyan-500/20 whitespace-nowrap cursor-pointer"
               >
                 <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Export STIX / JSON</span>
+                <span>Export STIX 2.1</span>
               </button>
             ) : (
               <span className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[#1F2937] bg-[#0B0F19] px-3 text-xs font-medium text-slate-400 whitespace-nowrap">
                 <Lock className="h-3 w-3 text-amber-400" aria-hidden="true" />
-                <span>STIX Export · Tier-2+</span>
+                <span>STIX 2.1 · Tier-2+</span>
               </span>
             )}
           </div>
@@ -854,6 +1083,184 @@ export function TriageReportPanel({
           </div>
           <div className="mt-3 whitespace-pre-wrap text-sm leading-relaxed text-slate-300">
             {defangNarrativeText(report.employeeResponseDraft.body)}
+          </div>
+        </div>
+      </section>
+
+      {/* 7. Case Lifecycle, Analyst Notes & Audit Trail */}
+      <section
+        aria-label="Case Lifecycle and Analyst Notes"
+        className="rounded-xl border border-[#1F2937] bg-[#111827] p-5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <ClipboardList className="h-4 w-4 text-cyan-400" aria-hidden="true" />
+            <div>
+              <h3 className="text-sm font-semibold text-slate-100">
+                Case Lifecycle &amp; Investigation Audit Trail
+              </h3>
+              <p className="text-xs text-slate-400">
+                {isDemoMode
+                  ? 'Read-only synthetic case workflow preview — mutations disabled in Portfolio Demo Mode.'
+                  : 'Every lifecycle transition, assignment, verdict override, and note is recorded in PostgreSQL audit logs.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="rounded-full border border-cyan-500/35 bg-cyan-500/10 px-3 py-1 font-mono text-[11px] font-semibold text-cyan-300">
+              Status: {caseStatus}
+            </span>
+            {assignedToEmail && (
+              <span className="rounded-full border border-[#1F2937] bg-[#0B0F19] px-3 py-1 font-mono text-[11px] text-slate-300">
+                Assignee: {assignedToEmail}
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* Lifecycle Progress Bar & Transitions */}
+        <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-[#1F2937] pt-4">
+          {CASE_LIFECYCLE_ORDER.map((stepStatus) => {
+            const isCurrent = stepStatus === caseStatus;
+            const canTransition =
+              !isDemoMode &&
+              Boolean(onTransitionCaseStatus) &&
+              VALID_NEXT_TRANSITIONS[caseStatus].includes(stepStatus);
+
+            if (canTransition && onTransitionCaseStatus) {
+              return (
+                <button
+                  key={stepStatus}
+                  type="button"
+                  disabled={workflowBusy}
+                  onClick={() => void onTransitionCaseStatus(stepStatus)}
+                  className="inline-flex h-8 items-center rounded-full border border-cyan-500/45 bg-cyan-500/10 px-3 font-mono text-[11px] font-semibold text-cyan-200 transition-colors hover:bg-cyan-500/20 disabled:opacity-50 cursor-pointer"
+                >
+                  Move → {stepStatus}
+                </button>
+              );
+            }
+
+            return (
+              <span
+                key={stepStatus}
+                className={`inline-flex h-8 items-center rounded-full border px-3 font-mono text-[11px] font-semibold ${
+                  isCurrent
+                    ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300'
+                    : 'border-[#1F2937] bg-[#0B0F19] text-slate-500'
+                }`}
+              >
+                {stepStatus}
+              </span>
+            );
+          })}
+        </div>
+
+        {workflowError && (
+          <p role="alert" className="mt-2.5 text-xs text-red-300">
+            {workflowError}
+          </p>
+        )}
+
+        {/* Analyst Notes & Audit History */}
+        <div className="mt-4 grid grid-cols-1 gap-4 border-t border-[#1F2937] pt-4 lg:grid-cols-2">
+          <div className="space-y-3">
+            <p className="text-xs font-semibold text-slate-200">
+              Analyst Notes ({analystNotes.length})
+            </p>
+            {analystNotes.length === 0 ? (
+              <p className="rounded-lg border border-[#1F2937] bg-[#0B0F19] p-3 text-xs text-slate-400">
+                No analyst notes recorded for this case yet.
+              </p>
+            ) : (
+              <div className="space-y-2 max-h-52 overflow-y-auto pr-1">
+                {analystNotes.map((note) => (
+                  <div
+                    key={note.id}
+                    className="rounded-lg border border-[#1F2937] bg-[#0B0F19] p-3 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-slate-400">
+                      <span className="font-mono text-cyan-300 truncate">{note.authorEmail}</span>
+                      <span className="font-mono shrink-0">
+                        {new Date(note.createdAt).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </span>
+                    </div>
+                    <p className="mt-1.5 text-slate-200 leading-relaxed break-words">
+                      {defangNarrativeText(note.content)}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {!isDemoMode && onAddAnalystNote && (
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={noteDraft}
+                  onChange={(e) => setNoteDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleSubmitNote();
+                    }
+                  }}
+                  placeholder="Add investigation note..."
+                  className="flex-1 rounded-lg border border-[#1F2937] bg-[#0B0F19] px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-[#06B6D4] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={workflowBusy || !noteDraft.trim()}
+                  onClick={() => void handleSubmitNote()}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[#06B6D4] px-3.5 text-xs font-bold text-[#0B0F19] transition-colors hover:bg-cyan-400 disabled:opacity-50 cursor-pointer"
+                >
+                  <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Add Note</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div className="space-y-3">
+            <p className="text-xs font-semibold text-slate-200">
+              Case Audit History ({auditHistory.length})
+            </p>
+            {auditHistory.length === 0 ? (
+              <p className="rounded-lg border border-[#1F2937] bg-[#0B0F19] p-3 text-xs text-slate-400">
+                Audit trail entries populate automatically on triage, workflow transitions, and exports.
+              </p>
+            ) : (
+              <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+                {auditHistory.map((entry) => (
+                  <div
+                    key={entry.id}
+                    className="rounded-lg border border-[#1F2937] bg-[#0B0F19] p-3 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <span className="font-mono font-semibold text-emerald-300">
+                        {entry.action}
+                      </span>
+                      <span className="font-mono text-slate-400">
+                        {new Date(entry.timestamp).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-slate-300 leading-relaxed break-words">
+                      {defangNarrativeText(entry.details)}
+                    </p>
+                    <p className="mt-1 font-mono text-[10px] text-slate-500">
+                      Actor: {entry.actorEmail} ({entry.actorRole})
+                    </p>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       </section>

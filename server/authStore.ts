@@ -18,11 +18,34 @@ import type {
   UserRole,
 } from '../src/types/auth.ts';
 import { ROLE_PERMISSIONS } from '../src/types/auth.ts';
-import type { OrganizationContext, TriageReport } from '../src/types/triage.ts';
+import type { CaseStatus, OrganizationContext, TriageReport, VerdictType } from '../src/types/triage.ts';
 import { DEFAULT_ORGANIZATION_CONTEXT } from '../src/data/sampleEmails.ts';
 import type { VerifiedFirebaseToken } from './firebaseAdmin.ts';
 
 export const DEFAULT_ORG_ID = 'org-acmecorp';
+
+export const VALID_CASE_TRANSITIONS: Record<CaseStatus, readonly CaseStatus[]> = {
+  NEW: ['IN_PROGRESS'],
+  IN_PROGRESS: ['ESCALATED', 'RESOLVED'],
+  ESCALATED: ['RESOLVED', 'IN_PROGRESS'],
+  RESOLVED: ['CLOSED', 'IN_PROGRESS'],
+  CLOSED: [],
+};
+
+const VALID_CASE_STATUSES = new Set<CaseStatus>([
+  'NEW',
+  'IN_PROGRESS',
+  'ESCALATED',
+  'RESOLVED',
+  'CLOSED',
+]);
+
+const VALID_VERDICTS = new Set<VerdictType>([
+  'MALICIOUS',
+  'SUSPICIOUS_BEC',
+  'BENIGN',
+  'INCONCLUSIVE',
+]);
 
 export interface SocCaseRecord {
   id: string;
@@ -33,6 +56,9 @@ export interface SocCaseRecord {
   headers: string;
   body: string;
   fileName?: string;
+  status: CaseStatus;
+  assignedToUid: string | null;
+  assignedToEmail: string | null;
   report: TriageReport;
   analystNotes: AnalystNote[];
   createdAt: string;
@@ -135,6 +161,9 @@ function toSocCaseRecord(row: DbCaseRow, notes: AnalystNote[]): SocCaseRecord {
     headers: row.headers,
     body: row.body,
     fileName: row.fileName ?? undefined,
+    status: row.caseStatus ?? 'NEW',
+    assignedToUid: row.assignedToUid ?? null,
+    assignedToEmail: row.assignedToEmail ?? null,
     report: row.report,
     analystNotes: notes,
     createdAt: toIsoString(row.createdAt) ?? new Date().toISOString(),
@@ -245,6 +274,32 @@ export async function getAuditLogForOrg(orgId: string): Promise<AuditLogEntry[]>
     }));
   } catch (error) {
     wrapDbError('getAuditLogForOrg', error);
+  }
+}
+
+export async function getAuditLogForCase(orgId: string, caseId: string): Promise<AuditLogEntry[]> {
+  try {
+    const db = getDb();
+    const rows = await db
+      .select()
+      .from(auditLogs)
+      .where(and(eq(auditLogs.orgId, orgId), eq(auditLogs.target, caseId)))
+      .orderBy(auditLogs.timestamp)
+      .limit(100);
+
+    return rows.map((row) => ({
+      id: row.id,
+      orgId: row.orgId,
+      timestamp: toIsoString(row.timestamp) ?? new Date().toISOString(),
+      actorEmail: row.actorEmail,
+      actorRole: row.actorRole,
+      action: row.action,
+      target: row.target ?? undefined,
+      outcome: row.outcome,
+      details: row.details,
+    }));
+  } catch (error) {
+    wrapDbError('getAuditLogForCase', error);
   }
 }
 
@@ -1200,6 +1255,270 @@ export async function addAnalystNoteToCase(params: {
     return { ok: true, note: toAnalystNote(inserted) };
   } catch (error) {
     wrapDbError('addAnalystNoteToCase', error);
+  }
+}
+
+/**
+ * Updates case lifecycle status, assignee, or analyst verdict with strict
+ * org_id isolation, role enforcement, lifecycle state-machine validation,
+ * and mandatory PostgreSQL audit logging on every change.
+ */
+export async function updateSocCaseWorkflow(params: {
+  caseId: string;
+  actor: AuthUser;
+  status?: unknown;
+  assignedToUid?: unknown;
+  verdict?: unknown;
+  verdictReason?: unknown;
+}): Promise<
+  { ok: true; record: SocCaseRecord } | { ok: false; status: number; error: string }
+> {
+  const hasStatus = params.status !== undefined;
+  const hasAssignee = params.assignedToUid !== undefined;
+  const hasVerdict = params.verdict !== undefined;
+
+  if (!hasStatus && !hasAssignee && !hasVerdict) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Provide at least one workflow update: status, assignedToUid, or verdict.',
+    };
+  }
+
+  let nextStatus: CaseStatus | undefined;
+  if (hasStatus) {
+    if (typeof params.status !== 'string' || !VALID_CASE_STATUSES.has(params.status as CaseStatus)) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Invalid case status. Expected NEW, IN_PROGRESS, ESCALATED, RESOLVED, or CLOSED.',
+      };
+    }
+    nextStatus = params.status as CaseStatus;
+  }
+
+  let nextVerdict: VerdictType | undefined;
+  if (hasVerdict) {
+    if (
+      typeof params.verdict !== 'string' ||
+      !VALID_VERDICTS.has(params.verdict as VerdictType)
+    ) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Invalid verdict. Expected MALICIOUS, SUSPICIOUS_BEC, BENIGN, or INCONCLUSIVE.',
+      };
+    }
+    nextVerdict = params.verdict as VerdictType;
+  }
+
+  const canManageOrgCases = roleHasPermission(params.actor.role, 'cases:read_org');
+
+  try {
+    const db = getDb();
+    return await db.transaction(async (tx) => {
+      const [row] = await tx
+        .select()
+        .from(socCases)
+        .where(eq(socCases.id, params.caseId))
+        .for('update');
+
+      if (!row) {
+        return { ok: false as const, status: 404, error: 'SOC case not found.' };
+      }
+
+      if (row.orgId !== params.actor.orgId) {
+        await tx.insert(auditLogs).values({
+          id: crypto.randomUUID(),
+          orgId: params.actor.orgId,
+          actorEmail: params.actor.email,
+          actorRole: params.actor.role,
+          action: 'CROSS_ORG_CASE_ACCESS',
+          target: params.caseId,
+          outcome: 'DENY',
+          details: `Blocked cross-organization workflow update targeting org ${row.orgId}.`,
+        });
+        return { ok: false as const, status: 403, error: 'Cross-organization case access denied.' };
+      }
+
+      if (!canManageOrgCases && row.ownerUid !== params.actor.uid) {
+        await tx.insert(auditLogs).values({
+          id: crypto.randomUUID(),
+          orgId: params.actor.orgId,
+          actorEmail: params.actor.email,
+          actorRole: params.actor.role,
+          action: 'CASE_WORKFLOW_DENIED',
+          target: params.caseId,
+          outcome: 'DENY',
+          details: 'Tier-1 Analyst blocked from modifying another analyst case.',
+        });
+        return {
+          ok: false as const,
+          status: 403,
+          error: 'Case-level isolation: you can only modify your own assigned cases.',
+        };
+      }
+
+      // Least-privilege restrictions for Tier-1 Analysts
+      if (!canManageOrgCases) {
+        if (hasAssignee) {
+          return {
+            ok: false as const,
+            status: 403,
+            error: 'Tier-2 Responder or SOC Administrator role is required to reassign cases.',
+          };
+        }
+        if (hasVerdict) {
+          return {
+            ok: false as const,
+            status: 403,
+            error: 'Tier-2 Responder or SOC Administrator role is required to override case verdicts.',
+          };
+        }
+        if (nextStatus && nextStatus !== 'IN_PROGRESS' && nextStatus !== 'ESCALATED') {
+          return {
+            ok: false as const,
+            status: 403,
+            error:
+              'Tier-1 Analysts can transition cases to IN_PROGRESS or ESCALATED; Tier-2+ clearance is required to resolve or close cases.',
+          };
+        }
+      }
+
+      const currentStatus: CaseStatus = row.caseStatus ?? 'NEW';
+      const now = new Date();
+      const auditEvents: Array<{ action: string; details: string }> = [];
+
+      let resolvedStatus: CaseStatus = currentStatus;
+      if (nextStatus && nextStatus !== currentStatus) {
+        const allowedTargets = VALID_CASE_TRANSITIONS[currentStatus] ?? [];
+        if (!allowedTargets.includes(nextStatus)) {
+          return {
+            ok: false as const,
+            status: 400,
+            error: `Invalid case lifecycle transition from ${currentStatus} to ${nextStatus}. Allowed next states: ${allowedTargets.length > 0 ? allowedTargets.join(', ') : 'none (CLOSED is terminal)'}.`,
+          };
+        }
+        resolvedStatus = nextStatus;
+        auditEvents.push({
+          action: 'CASE_STATUS_UPDATED',
+          details: `Transitioned case lifecycle status from ${currentStatus} to ${nextStatus}.`,
+        });
+      }
+
+      let resolvedAssignedUid = row.assignedToUid ?? null;
+      let resolvedAssignedEmail = row.assignedToEmail ?? null;
+      if (hasAssignee) {
+        if (params.assignedToUid === null || params.assignedToUid === '') {
+          resolvedAssignedUid = null;
+          resolvedAssignedEmail = null;
+          auditEvents.push({
+            action: 'CASE_ASSIGNED',
+            details: `Cleared case assignment (previously ${row.assignedToEmail ?? 'unassigned'}).`,
+          });
+        } else if (typeof params.assignedToUid === 'string') {
+          const [assignee] = await tx
+            .select()
+            .from(users)
+            .where(eq(users.uid, params.assignedToUid))
+            .limit(1);
+
+          if (!assignee) {
+            return { ok: false as const, status: 404, error: 'Target assignee user not found.' };
+          }
+          if (assignee.orgId !== params.actor.orgId) {
+            await tx.insert(auditLogs).values({
+              id: crypto.randomUUID(),
+              orgId: params.actor.orgId,
+              actorEmail: params.actor.email,
+              actorRole: params.actor.role,
+              action: 'CROSS_ORG_CASE_ASSIGNMENT',
+              target: params.caseId,
+              outcome: 'DENY',
+              details: `Blocked cross-organization case assignment to user in ${assignee.orgId}.`,
+            });
+            return {
+              ok: false as const,
+              status: 403,
+              error: 'Cannot assign a case to a user outside your organization.',
+            };
+          }
+          if (assignee.status !== 'active') {
+            return {
+              ok: false as const,
+              status: 400,
+              error: 'Cannot assign a case to a suspended user account.',
+            };
+          }
+          resolvedAssignedUid = assignee.uid;
+          resolvedAssignedEmail = assignee.email;
+          auditEvents.push({
+            action: 'CASE_ASSIGNED',
+            details: `Assigned case to ${assignee.email} (${assignee.role}).`,
+          });
+        } else {
+          return { ok: false as const, status: 400, error: 'assignedToUid must be a string or null.' };
+        }
+      }
+
+      let resolvedReport: TriageReport = row.report;
+      if (nextVerdict && nextVerdict !== row.report.verdict) {
+        const previousVerdict = row.report.verdict;
+        const reasonNote =
+          typeof params.verdictReason === 'string' && params.verdictReason.trim()
+            ? ` Reason: ${params.verdictReason.trim().slice(0, 300)}`
+            : '';
+        resolvedReport = {
+          ...row.report,
+          verdict: nextVerdict,
+        };
+        auditEvents.push({
+          action: 'CASE_VERDICT_UPDATED',
+          details: `Analyst override changed verdict from ${previousVerdict} to ${nextVerdict}.${reasonNote}`,
+        });
+      }
+
+      const [updated] = await tx
+        .update(socCases)
+        .set({
+          caseStatus: resolvedStatus,
+          assignedToUid: resolvedAssignedUid,
+          assignedToEmail: resolvedAssignedEmail,
+          report: resolvedReport,
+          updatedAt: now,
+        })
+        .where(eq(socCases.id, row.id))
+        .returning();
+
+      for (const evt of auditEvents) {
+        await tx.insert(auditLogs).values({
+          id: crypto.randomUUID(),
+          orgId: params.actor.orgId,
+          actorEmail: params.actor.email,
+          actorRole: params.actor.role,
+          action: evt.action,
+          target: row.id,
+          outcome: 'ALLOW',
+          details: evt.details,
+        });
+      }
+
+      const noteRows = await tx
+        .select()
+        .from(analystNotes)
+        .where(eq(analystNotes.caseId, row.id))
+        .orderBy(analystNotes.createdAt);
+
+      return {
+        ok: true as const,
+        record: {
+          ...toSocCaseRecord(updated, noteRows.map(toAnalystNote)),
+          report: filterReportForRole(updated.report, params.actor.role),
+        },
+      };
+    });
+  } catch (error) {
+    wrapDbError('updateSocCaseWorkflow', error);
   }
 }
 

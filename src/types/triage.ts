@@ -1,6 +1,30 @@
-export type VerdictType = 'MALICIOUS' | 'SUSPICIOUS_BEC' | 'SPAM' | 'BENIGN';
+export type VerdictType = 'MALICIOUS' | 'SUSPICIOUS_BEC' | 'SPAM' | 'BENIGN' | 'INCONCLUSIVE';
 
-export type AuthCheckStatus = 'PASS' | 'FAIL' | 'SOFTFAIL' | 'NEUTRAL' | 'NONE' | 'UNKNOWN';
+export type CaseStatus = 'NEW' | 'IN_PROGRESS' | 'ESCALATED' | 'RESOLVED' | 'CLOSED';
+
+export const CASE_LIFECYCLE_ORDER: readonly CaseStatus[] = [
+  'NEW',
+  'IN_PROGRESS',
+  'ESCALATED',
+  'RESOLVED',
+  'CLOSED',
+] as const;
+
+export type AuthCheckStatus =
+  | 'PASS'
+  | 'FAIL'
+  | 'SOFTFAIL'
+  | 'NEUTRAL'
+  | 'NONE'
+  | 'TEMPERROR'
+  | 'PERMERROR'
+  | 'UNKNOWN';
+
+export type DmarcPolicy = 'none' | 'quarantine' | 'reject' | 'unknown';
+
+export type ReportSeverity = 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW' | 'INFO';
+
+export type IncidentPriority = 'P1' | 'P2' | 'P3' | 'P4';
 
 export type IoCType = 'URL' | 'DOMAIN' | 'IP' | 'FILE_HASH';
 
@@ -20,6 +44,14 @@ export interface OrganizationContext {
   targetDepartment: DepartmentOption;
 }
 
+export interface AttachmentMetadata {
+  filename: string;
+  contentType: string;
+  disposition: string;
+  sizeBytes: number;
+  sha256: string;
+}
+
 export interface ScreenshotPayload {
   mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
   base64: string;
@@ -31,6 +63,8 @@ export interface TriageRequestPayload {
   headers: string;
   body: string;
   fileName?: string;
+  ocrText?: string;
+  decodedQrStrings?: string[];
   screenshot?: {
     mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
     base64: string;
@@ -48,9 +82,19 @@ export interface AuthForensics {
   spf: AuthCheckStatus;
   dkim: AuthCheckStatus;
   dmarc: AuthCheckStatus;
+  dmarcPolicy?: DmarcPolicy;
+  spfAligned?: boolean;
+  dkimAligned?: boolean;
+  dkimVerificationNote?: string;
   fromAddress: string;
+  toAddress?: string;
+  ccAddress?: string;
   replyToAddress: string;
   returnPath: string;
+  dateHeader?: string;
+  messageId?: string;
+  receivedChain?: string[];
+  attachments?: AttachmentMetadata[];
   alignmentStatus: 'ALIGNED' | 'MISMATCH' | 'THIRD_PARTY_RELAY' | 'INCOMPLETE';
   alignmentDetails: string;
   originatingIp: string;
@@ -120,12 +164,18 @@ export interface TriageReport {
   analyzedAt: string;
   subjectSummary: string;
   verdict: VerdictType;
+  severity?: ReportSeverity;
+  priority?: IncidentPriority;
   confidenceScore: number;
+  confidenceLimitations?: string;
   mitreAttack: MitreAttackRef;
+  mitreTechniques?: MitreAttackRef[];
   recommendedAction: string;
   promptInjectionDetected: boolean;
   promptInjectionDetails: string;
   executiveRationale: string[];
+  evidenceReferences?: string[];
+  investigationGaps?: string[];
   authForensics: AuthForensics;
   iocs: ExtractedIoC[];
   remediationPlaybook?: RemediationStep[];

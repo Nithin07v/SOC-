@@ -10,7 +10,7 @@ import {
   timestamp,
 } from 'drizzle-orm/pg-core';
 import type { UserRole } from '../types/auth.ts';
-import type { TriageReport, VipExecutive } from '../types/triage.ts';
+import type { CaseStatus, TriageReport, VipExecutive } from '../types/triage.ts';
 
 export const organizations = pgTable('organizations', {
   id: text('id').primaryKey(),
@@ -74,6 +74,9 @@ export const socCases = pgTable(
     headers: text('headers').notNull(),
     body: text('body').notNull(),
     fileName: text('file_name'),
+    caseStatus: text('case_status').$type<CaseStatus>().notNull().default('NEW'),
+    assignedToUid: text('assigned_to_uid'),
+    assignedToEmail: text('assigned_to_email'),
     report: jsonb('report').$type<TriageReport>().notNull(),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),

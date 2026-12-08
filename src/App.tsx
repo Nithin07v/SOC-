@@ -13,10 +13,22 @@ import {
 import { OrganizationContextDrawer } from './components/OrganizationContextDrawer';
 import { TopHeader } from './components/TopHeader';
 import { TriageReportPanel } from './components/TriageReportPanel';
+import {
+  DEMO_CASES,
+  DEMO_ORGANIZATION_CONTEXT,
+  DEMO_READONLY_USER,
+  type DemoCaseRecord,
+} from './data/demoCases';
 import { DEFAULT_ORGANIZATION_CONTEXT } from './data/sampleEmails';
 import { firebaseAuth } from './firebase';
-import { hasPermission, type AuthUser } from './types/auth';
+import {
+  hasPermission,
+  type AnalystNote,
+  type AuditLogEntry,
+  type AuthUser,
+} from './types/auth';
 import type {
+  CaseStatus,
   OrganizationContext,
   QuotaSnapshot,
   SampleEmailPreset,
@@ -25,9 +37,14 @@ import type {
   TriageReport,
 } from './types/triage';
 import {
+  build22SectionInvestigationReport,
+  render22SectionMarkdown,
+} from './utils/investigationReport';
+import {
   buildRuleBasedFallbackReport,
   runLocalPreExtraction,
 } from './utils/localForensics';
+import { buildValidatedStix21Bundle } from './utils/stixExport';
 
 const HISTORY_STORAGE_PREFIX = 'soc_triage_case_history_v2_';
 const MAX_HISTORY_ITEMS = 20;
@@ -106,7 +123,17 @@ export default function App() {
   const [fileName, setFileName] = useState('');
   const [screenshot, setScreenshot] = useState<ScreenshotPayload | null>(null);
 
+  const [demoMode, setDemoMode] = useState(false);
+  const [activeDemoCaseId, setActiveDemoCaseId] = useState<string>(DEMO_CASES[0].id);
+
   const [report, setReport] = useState<TriageReport | null>(null);
+  const [activeCaseStatus, setActiveCaseStatus] = useState<CaseStatus>('NEW');
+  const [activeCaseAssignee, setActiveCaseAssignee] = useState<string | null>(null);
+  const [activeCaseNotes, setActiveCaseNotes] = useState<AnalystNote[]>([]);
+  const [activeCaseAuditHistory, setActiveCaseAuditHistory] = useState<AuditLogEntry[]>([]);
+  const [workflowBusy, setWorkflowBusy] = useState(false);
+  const [workflowError, setWorkflowError] = useState<string | null>(null);
+
   const [history, setHistory] = useState<TriageHistoryItem[]>([]);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [progressStepIndex, setProgressStepIndex] = useState(0);
@@ -121,11 +148,12 @@ export default function App() {
   const lastCompletedModeRef = useRef<TriageReport['analysisMode'] | null>(null);
   const stepTimerRef = useRef<number | null>(null);
 
-  const canEditOrgPolicy = hasPermission(currentUser, 'org_context:write');
-  const canManageUsers = hasPermission(currentUser, 'users:manage');
-  const canViewSiem = hasPermission(currentUser, 'siem:view');
-  const canViewCommands = hasPermission(currentUser, 'containment:commands');
-  const canExportStix = hasPermission(currentUser, 'stix:export');
+  const activeUser = demoMode ? DEMO_READONLY_USER : currentUser;
+  const canEditOrgPolicy = !demoMode && hasPermission(activeUser, 'org_context:write');
+  const canManageUsers = !demoMode && hasPermission(activeUser, 'users:manage');
+  const canViewSiem = hasPermission(activeUser, 'siem:view');
+  const canViewCommands = hasPermission(activeUser, 'containment:commands');
+  const canExportStix = hasPermission(activeUser, 'stix:export');
 
   const getFreshIdToken = useCallback(async (): Promise<string | null> => {
     const active = firebaseAuth.currentUser;
@@ -147,6 +175,11 @@ export default function App() {
     setFileName('');
     setScreenshot(null);
     setReport(null);
+    setActiveCaseStatus('NEW');
+    setActiveCaseAssignee(null);
+    setActiveCaseNotes([]);
+    setActiveCaseAuditHistory([]);
+    setWorkflowError(null);
     setHistory([]);
     setError(null);
     setDedupNotice(null);
@@ -155,6 +188,36 @@ export default function App() {
     lastCompletedKeyRef.current = null;
     lastCompletedModeRef.current = null;
   }, []);
+
+  const loadDemoCase = useCallback((demoCase: DemoCaseRecord) => {
+    setActiveDemoCaseId(demoCase.id);
+    setOrgContext(DEMO_ORGANIZATION_CONTEXT);
+    setHeaders(demoCase.headers);
+    setBody(demoCase.body);
+    setFileName(demoCase.fileName);
+    setScreenshot(null);
+    setReport(demoCase.report);
+    setActiveCaseStatus(demoCase.status);
+    setActiveCaseAssignee(demoCase.assignedToEmail);
+    setActiveCaseNotes(demoCase.analystNotes);
+    setActiveCaseAuditHistory(demoCase.auditHistory);
+    setWorkflowError(null);
+    setError(null);
+    setDedupNotice(null);
+  }, []);
+
+  const handleEnterDemoMode = useCallback(() => {
+    setDemoMode(true);
+    setOrgDrawerOpen(false);
+    setAdminDrawerOpen(false);
+    loadDemoCase(DEMO_CASES[0]);
+  }, [loadDemoCase]);
+
+  const handleExitDemoMode = useCallback(() => {
+    setDemoMode(false);
+    clearWorkspaceState();
+    setOrgContext(DEFAULT_ORGANIZATION_CONTEXT);
+  }, [clearWorkspaceState]);
 
   const handleSyncComplete = useCallback((user: AuthUser) => {
     setFirebaseUser(firebaseAuth.currentUser);
@@ -357,9 +420,9 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [cooldownRemaining]);
 
-  // Persist history scoped strictly to the authenticated user's Firebase UID
+  // Persist history scoped strictly to the authenticated user's Firebase UID (never in Demo Mode)
   useEffect(() => {
-    if (!currentUser) return;
+    if (!currentUser || demoMode) return;
     try {
       localStorage.setItem(
         `${HISTORY_STORAGE_PREFIX}${currentUser.uid}`,
@@ -368,7 +431,7 @@ export default function App() {
     } catch {
       // Ignore storage quota errors
     }
-  }, [currentUser, history]);
+  }, [currentUser, demoMode, history]);
 
   useEffect(() => {
     return () => {
@@ -456,7 +519,7 @@ export default function App() {
   }, []);
 
   const handleRunTriage = useCallback(async () => {
-    if (!currentUser) return;
+    if (!activeUser) return;
 
     // 1. Synchronous duplicate-click guard
     if (inFlightRef.current) {
@@ -467,6 +530,30 @@ export default function App() {
       setError('Please provide SMTP headers, email body content, or a screenshot first.');
       return;
     }
+
+    // Safe Read-Only Portfolio Demo Mode: strictly client-side deterministic analysis (0 API calls, 0 DB writes)
+    if (demoMode) {
+      const demoLocalReport = buildRuleBasedFallbackReport({
+        headers,
+        body,
+        fileName: fileName || undefined,
+        hasScreenshot: Boolean(screenshot),
+        orgContext: DEMO_ORGANIZATION_CONTEXT,
+        quotaExhausted: 'NONE',
+        quotaMessage:
+          'Read-Only Portfolio Demo Mode — evaluated deterministically in browser memory (0 live Gemini API calls, 0 database writes).',
+      });
+      setReport(demoLocalReport);
+      setActiveCaseStatus('NEW');
+      setActiveCaseAssignee(DEMO_READONLY_USER.email);
+      setActiveCaseNotes([]);
+      setActiveCaseAuditHistory([]);
+      setError(null);
+      setDedupNotice(null);
+      return;
+    }
+
+    if (!currentUser) return;
 
     // 2. Prevent duplicate Gemini API call when identical evidence already has a Gemini AI report
     if (
@@ -593,6 +680,11 @@ export default function App() {
         const nextReport = filterReportForUser(data.report, currentUser);
         setProgressStepIndex(TRIAGE_PROGRESS_STEPS.length);
         setReport(nextReport);
+        setActiveCaseStatus('NEW');
+        setActiveCaseAssignee(null);
+        setActiveCaseNotes([]);
+        setActiveCaseAuditHistory([]);
+        setWorkflowError(null);
         setError(null);
 
         if (nextReport.retryAfterSeconds && nextReport.retryAfterSeconds > 0) {
@@ -642,10 +734,12 @@ export default function App() {
       setIsAnalyzing(false);
     }
   }, [
+    activeUser,
     body,
     cooldownRemaining,
     currentEvidenceKey,
     currentUser,
+    demoMode,
     fileName,
     getFreshIdToken,
     handleSignOut,
@@ -656,6 +750,197 @@ export default function App() {
     saveReportToHistory,
     screenshot,
   ]);
+
+  const triggerDownload = useCallback((content: string, filename: string, mimeType: string) => {
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }, []);
+
+  const handleExportStix = useCallback(async () => {
+    if (!report || !canExportStix) return;
+
+    if (!demoMode && currentUser) {
+      const token = await getFreshIdToken();
+      if (token) {
+        try {
+          const res = await fetch(`/api/cases/${encodeURIComponent(report.id)}/stix`, {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (res.ok) {
+            const text = await res.text();
+            triggerDownload(text, `stix-2.1-${report.id.slice(0, 8)}.json`, 'application/stix+json');
+            return;
+          }
+          if (res.status === 403) {
+            const errData = (await res.json().catch(() => ({}))) as { error?: string };
+            setWorkflowError(errData.error || 'STIX 2.1 export requires Tier-2+ clearance.');
+            return;
+          }
+        } catch {
+          // Fall through to client-side validated STIX 2.1 export if offline
+        }
+      }
+    }
+
+    const bundle = buildValidatedStix21Bundle(report, {
+      caseId: report.id,
+      orgId: activeUser?.orgId,
+    });
+    triggerDownload(
+      JSON.stringify(bundle, null, 2),
+      `stix-2.1-${report.id.slice(0, 8)}.json`,
+      'application/stix+json'
+    );
+  }, [activeUser, canExportStix, currentUser, demoMode, getFreshIdToken, report, triggerDownload]);
+
+  const handleExportReport = useCallback(
+    async (format: 'markdown' | 'json') => {
+      if (!report) return;
+
+      if (!demoMode && currentUser) {
+        const token = await getFreshIdToken();
+        if (token) {
+          try {
+            const res = await fetch(
+              `/api/cases/${encodeURIComponent(report.id)}/report?format=${format}`,
+              { headers: { Authorization: `Bearer ${token}` } }
+            );
+            if (res.ok) {
+              const text = await res.text();
+              triggerDownload(
+                text,
+                `soc-investigation-22sec-${report.id.slice(0, 8)}.${format === 'markdown' ? 'md' : 'json'}`,
+                format === 'markdown' ? 'text/markdown' : 'application/json'
+              );
+              return;
+            }
+          } catch {
+            // Fall through to local 22-section report generator if offline
+          }
+        }
+      }
+
+      const doc = build22SectionInvestigationReport({
+        caseId: report.id,
+        caseStatus: activeCaseStatus,
+        fileName: fileName || undefined,
+        report,
+        analyst: activeUser,
+        ownerEmail: activeUser?.email,
+        assignedToEmail: activeCaseAssignee,
+        analystNotes: activeCaseNotes,
+        auditHistory: activeCaseAuditHistory,
+      });
+
+      if (format === 'markdown') {
+        triggerDownload(
+          render22SectionMarkdown(doc),
+          `soc-investigation-22sec-${report.id.slice(0, 8)}.md`,
+          'text/markdown'
+        );
+      } else {
+        triggerDownload(
+          JSON.stringify(doc, null, 2),
+          `soc-investigation-22sec-${report.id.slice(0, 8)}.json`,
+          'application/json'
+        );
+      }
+    },
+    [
+      activeCaseAssignee,
+      activeCaseAuditHistory,
+      activeCaseNotes,
+      activeCaseStatus,
+      activeUser,
+      currentUser,
+      demoMode,
+      fileName,
+      getFreshIdToken,
+      report,
+      triggerDownload,
+    ]
+  );
+
+  const handleTransitionCaseStatus = useCallback(
+    async (nextStatus: CaseStatus) => {
+      if (demoMode || !report || !currentUser) return;
+      const token = await getFreshIdToken();
+      if (!token) return;
+      setWorkflowBusy(true);
+      setWorkflowError(null);
+      try {
+        const res = await fetch(`/api/cases/${encodeURIComponent(report.id)}/workflow`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ status: nextStatus }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          caseRecord?: {
+            status: CaseStatus;
+            assignedToEmail: string | null;
+            analystNotes: AnalystNote[];
+          };
+          error?: string;
+        };
+        if (!res.ok || !data.caseRecord) {
+          setWorkflowError(data.error || 'Failed to update case lifecycle status.');
+          return;
+        }
+        setActiveCaseStatus(data.caseRecord.status);
+        setActiveCaseAssignee(data.caseRecord.assignedToEmail);
+        setActiveCaseNotes(data.caseRecord.analystNotes);
+      } catch {
+        setWorkflowError('Network error while updating case status.');
+      } finally {
+        setWorkflowBusy(false);
+      }
+    },
+    [currentUser, demoMode, getFreshIdToken, report]
+  );
+
+  const handleAddAnalystNote = useCallback(
+    async (content: string) => {
+      if (demoMode || !report || !currentUser) return;
+      const token = await getFreshIdToken();
+      if (!token) return;
+      setWorkflowBusy(true);
+      setWorkflowError(null);
+      try {
+        const res = await fetch(`/api/cases/${encodeURIComponent(report.id)}/notes`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ content }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          note?: AnalystNote;
+          error?: string;
+        };
+        if (!res.ok || !data.note) {
+          setWorkflowError(data.error || 'Failed to save analyst note.');
+          return;
+        }
+        setActiveCaseNotes((prev) => [...prev, data.note!]);
+      } catch {
+        setWorkflowError('Network error while saving analyst note.');
+      } finally {
+        setWorkflowBusy(false);
+      }
+    },
+    [currentUser, demoMode, getFreshIdToken, report]
+  );
 
   const handleSelectHistoryItem = useCallback(
     (item: TriageHistoryItem) => {
@@ -699,8 +984,8 @@ export default function App() {
     );
   }
 
-  // Gate entire application behind Firebase Authentication + Email Verification
-  if (!currentUser || !currentUser.emailVerified || !firebaseUser?.emailVerified) {
+  // Gate live workspace behind Firebase Auth + Email Verification, unless user launched Read-Only Demo Mode
+  if (!demoMode && (!currentUser || !currentUser.emailVerified || !firebaseUser?.emailVerified)) {
     return (
       <AuthPage
         pendingVerificationUser={
@@ -711,6 +996,7 @@ export default function App() {
         onSyncComplete={handleSyncComplete}
         onVerificationRefreshed={handleVerificationRefreshed}
         onSignOutPending={handleSignOut}
+        onEnterDemoMode={handleEnterDemoMode}
       />
     );
   }
@@ -718,7 +1004,8 @@ export default function App() {
   return (
     <div className="min-h-screen bg-[#0B0F19] text-slate-100">
       <TopHeader
-        currentUser={currentUser}
+        currentUser={activeUser!}
+        isDemoMode={demoMode}
         orgDrawerOpen={orgDrawerOpen}
         onToggleOrgDrawer={() => {
           setOrgDrawerOpen((prev) => !prev);
@@ -729,15 +1016,60 @@ export default function App() {
           setAdminDrawerOpen((prev) => !prev);
           setOrgDrawerOpen(false);
         }}
-        onSignOut={() => void handleSignOut()}
+        onSignOut={() => {
+          if (demoMode) {
+            handleExitDemoMode();
+          } else {
+            void handleSignOut();
+          }
+        }}
         companyDomain={orgContext.companyDomain}
         onSelectSample={handleSelectSample}
-        history={history}
+        history={demoMode ? [] : history}
         activeReportId={report?.id}
         onSelectHistoryItem={handleSelectHistoryItem}
         onDeleteHistoryItem={handleDeleteHistoryItem}
         onClearHistory={handleClearHistory}
       />
+
+      {demoMode && (
+        <div className="border-b border-cyan-500/30 bg-cyan-950/25">
+          <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-3 px-4 py-2.5 sm:px-6">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="rounded-full border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-0.5 font-mono text-[11px] font-bold text-cyan-200">
+                READ-ONLY DEMO MODE
+              </span>
+              <span className="text-xs text-slate-300">
+                5 synthetic <code className="text-cyan-300">.example</code> cases · 0 live Gemini API calls · 0 database writes
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {DEMO_CASES.map((dc) => (
+                <button
+                  key={dc.id}
+                  type="button"
+                  onClick={() => loadDemoCase(dc)}
+                  className={`inline-flex h-7 items-center rounded-full border px-2.5 text-[11px] font-semibold transition-colors cursor-pointer ${
+                    activeDemoCaseId === dc.id
+                      ? 'border-[#06B6D4] bg-cyan-500/20 text-cyan-200'
+                      : 'border-[#1F2937] bg-[#111827] text-slate-300 hover:border-cyan-500/50 hover:text-cyan-200'
+                  }`}
+                >
+                  {dc.shortLabel}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={handleExitDemoMode}
+                className="ml-1 inline-flex h-7 items-center rounded-full border border-amber-500/40 bg-amber-500/10 px-3 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/20 cursor-pointer"
+              >
+                Exit Demo &amp; Sign In
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <OrganizationContextDrawer
         isOpen={orgDrawerOpen}
@@ -747,7 +1079,7 @@ export default function App() {
         onClose={() => setOrgDrawerOpen(false)}
       />
 
-      {canManageUsers && (
+      {canManageUsers && currentUser && (
         <AdminAccessDrawer
           isOpen={adminDrawerOpen}
           getFreshIdToken={getFreshIdToken}
@@ -770,8 +1102,8 @@ export default function App() {
               localPreExtraction={localPreExtraction}
               isAnalyzing={isAnalyzing}
               progressStepIndex={progressStepIndex}
-              dailyQuotaExhausted={Boolean(quotaSnapshot?.dailyExhausted)}
-              cooldownRemaining={cooldownRemaining}
+              dailyQuotaExhausted={!demoMode && Boolean(quotaSnapshot?.dailyExhausted)}
+              cooldownRemaining={demoMode ? 0 : cooldownRemaining}
               dedupNotice={dedupNotice}
               onHeadersChange={setHeaders}
               onBodyChange={setBody}
@@ -792,11 +1124,22 @@ export default function App() {
               report={report}
               isAnalyzing={isAnalyzing}
               error={error}
-              dailyQuotaExhausted={Boolean(quotaSnapshot?.dailyExhausted)}
-              cooldownRemaining={cooldownRemaining}
+              dailyQuotaExhausted={!demoMode && Boolean(quotaSnapshot?.dailyExhausted)}
+              cooldownRemaining={demoMode ? 0 : cooldownRemaining}
               canViewSiem={canViewSiem}
               canViewCommands={canViewCommands}
               canExportStix={canExportStix}
+              isDemoMode={demoMode}
+              caseStatus={activeCaseStatus}
+              assignedToEmail={activeCaseAssignee}
+              analystNotes={activeCaseNotes}
+              auditHistory={activeCaseAuditHistory}
+              workflowBusy={workflowBusy}
+              workflowError={workflowError}
+              onExportStix={handleExportStix}
+              onExportReport={handleExportReport}
+              onTransitionCaseStatus={handleTransitionCaseStatus}
+              onAddAnalystNote={handleAddAnalystNote}
               onRetry={handleRunTriage}
               onSelectSample={handleSelectSample}
             />

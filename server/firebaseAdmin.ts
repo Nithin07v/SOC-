@@ -58,6 +58,7 @@ export interface FirebaseConfigEnvInput {
 }
 
 const SIMPLE_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const DEFAULT_FIREBASE_PROJECT_ID = 'basic-park-0q7xb';
 // Official Google Cloud / Firebase project ID format: 6-30 lowercase alphanumeric chars or hyphens
 const VALID_GCP_PROJECT_ID_REGEX = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
 const PEM_KEY_REGEX =
@@ -76,10 +77,10 @@ function isStaleNonJsonPlaceholder(value: unknown): boolean {
 function getAppletProjectId(): string {
   const staticId =
     typeof firebaseConfig?.projectId === 'string' ? firebaseConfig.projectId.trim() : '';
-  if (staticId && staticId !== 'remixed-project-id') {
+  if (staticId && staticId !== 'remixed-project-id' && VALID_GCP_PROJECT_ID_REGEX.test(staticId)) {
     return staticId;
   }
-  return '';
+  return DEFAULT_FIREBASE_PROJECT_ID;
 }
 
 /**
@@ -142,12 +143,11 @@ function parseRawServiceAccountObject(rawInput: unknown): Record<string, unknown
   // Trim whitespace and optional UTF-8 BOM
   let candidate = rawInput.replace(/^\uFEFF/, '').trim();
 
-  // Unwrap accidental outer single quotes around a JSON object (e.g. '{...}')
+  // Unwrap accidental outer single quotes around a JSON object or base64 payload
   if (
     candidate.length >= 2 &&
     candidate.startsWith("'") &&
-    candidate.endsWith("'") &&
-    candidate.slice(1, -1).trim().startsWith('{')
+    candidate.endsWith("'")
   ) {
     candidate = candidate.slice(1, -1).trim();
   }
@@ -166,16 +166,29 @@ function parseRawServiceAccountObject(rawInput: unknown): Record<string, unknown
       return JSON.parse(escaped) as unknown;
     },
     () => {
-      // Optional base64-encoded service account JSON support
-      const compact = candidate.replace(/\s+/g, '');
+      // Base64-encoded service account JSON support (standard & URL-safe, optional outer quotes)
+      let b64Source = candidate;
+      if (
+        b64Source.length >= 2 &&
+        b64Source.startsWith('"') &&
+        b64Source.endsWith('"')
+      ) {
+        b64Source = b64Source.slice(1, -1).trim();
+      }
+      const compact = b64Source.replace(/\s+/g, '');
       if (compact.length < 64 || !/^[A-Za-z0-9+/=_-]+$/.test(compact)) {
         throw new Error('Not base64');
       }
-      const decoded = Buffer.from(compact, 'base64').toString('utf8').trim();
+      const standardB64 = compact.replace(/-/g, '+').replace(/_/g, '/');
+      const decoded = Buffer.from(standardB64, 'base64').toString('utf8').replace(/^\uFEFF/, '').trim();
       if (!decoded.startsWith('{')) {
         throw new Error('Decoded base64 is not a JSON object');
       }
-      return JSON.parse(decoded) as unknown;
+      try {
+        return JSON.parse(decoded) as unknown;
+      } catch {
+        return JSON.parse(escapeRawNewlinesInJsonStrings(decoded)) as unknown;
+      }
     },
   ];
 
@@ -192,7 +205,7 @@ function parseRawServiceAccountObject(rawInput: unknown): Record<string, unknown
 
   throw new TokenVerificationError(
     'CONFIG_ERROR',
-    'FIREBASE_SERVICE_ACCOUNT_JSON is not valid JSON. Provide a valid Firebase service-account JSON object, or remove FIREBASE_SERVICE_ACCOUNT_JSON to use automatic project-ID token verification.'
+    'FIREBASE_SERVICE_ACCOUNT_JSON is not valid JSON. Provide a valid Firebase service-account JSON object (raw or Base64-encoded), or remove FIREBASE_SERVICE_ACCOUNT_JSON to use automatic project-ID token verification.'
   );
 }
 

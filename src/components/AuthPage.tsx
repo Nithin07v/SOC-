@@ -42,6 +42,7 @@ interface AuthPageProps {
   onSyncComplete: (user: AuthUser) => void;
   onVerificationRefreshed: (user: FirebaseUser, claimAdmin: boolean) => Promise<void>;
   onSignOutPending: () => Promise<void>;
+  onEnterDemoMode?: () => void;
 }
 
 const ROLE_ORDER: UserRole[] = ['tier1_analyst', 'tier2_responder', 'soc_admin'];
@@ -83,6 +84,7 @@ export function AuthPage({
   onSyncComplete,
   onVerificationRefreshed,
   onSignOutPending,
+  onEnterDemoMode,
 }: AuthPageProps) {
   const [statusLoading, setStatusLoading] = useState(true);
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse>({
@@ -793,6 +795,32 @@ export function AuthPage({
                   </form>
                 )}
               </>
+            )}
+
+            {onEnterDemoMode && (
+              <div className="mt-5 border-t border-[#1F2937] pt-5">
+                <div className="rounded-lg border border-cyan-500/25 bg-[#0B0F19] p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-bold text-slate-100">
+                      Read-Only Portfolio Demo Mode
+                    </p>
+                    <span className="rounded-full border border-cyan-500/35 bg-cyan-500/10 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-300">
+                      5 Synthetic .example Cases
+                    </span>
+                  </div>
+                  <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
+                    Inspect Credential Phishing, CEO Gift-Card BEC, Vendor Invoice Redirection, Prompt-Injection Evasion, and Legitimate Marketing (SPF Softfail) strictly in browser memory — zero live Gemini quota or database access.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={onEnterDemoMode}
+                    className="mt-3 inline-flex h-9 w-full items-center justify-center gap-2 rounded-full border border-cyan-500/45 bg-cyan-500/10 px-4 text-xs font-semibold text-cyan-200 transition-colors hover:bg-cyan-500/20 cursor-pointer"
+                  >
+                    <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Launch Read-Only Portfolio Demo</span>
+                  </button>
+                </div>
+              </div>
             )}
           </div>
 

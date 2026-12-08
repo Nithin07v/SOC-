@@ -16,6 +16,8 @@ const STRICT_DOMAIN_REGEX =
 const STRICT_IPV4_REGEX =
   /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
 
+const STRICT_SHA256_REGEX = /^[a-f0-9]{64}$/;
+
 const STRICT_TECHNIQUE_REGEX = /^[A-Z]\d{4}(?:\.\d{3})?$/;
 
 const DANGEROUS_PS_CHARS_REGEX = /['"`$;|&<>(){}[\]#\r\n\\]/;
@@ -46,8 +48,8 @@ export function validateStrictDomain(raw: string | undefined | null): string | n
   const candidate = raw
     .trim()
     .toLowerCase()
-    .replace(/^https?:\/\//i, '')
-    .replace(/^hxxps?:\/\//i, '')
+    .replace(/^https?(?:\[:\]|:)\/\//i, '')
+    .replace(/^hxxps?(?:\[:\]|:)\/\//i, '')
     .replace(/\[\.\]/g, '.')
     .split('/')[0]
     .split(':')[0]
@@ -64,6 +66,7 @@ export function validateStrictDomain(raw: string | undefined | null): string | n
 export function validateStrictIpv4(raw: string | undefined | null): string | null {
   if (!raw || typeof raw !== 'string') return null;
   const candidate = raw.trim().replace(/\[\.\]/g, '.');
+  if (DANGEROUS_PS_CHARS_REGEX.test(candidate)) return null;
   if (!STRICT_IPV4_REGEX.test(candidate)) return null;
   const [a, b] = candidate.split('.').map(Number);
   if (
@@ -76,6 +79,42 @@ export function validateStrictIpv4(raw: string | undefined | null): string | nul
   ) {
     return null;
   }
+  return candidate;
+}
+
+/**
+ * Strictly validates a public IPv6 address (lowercase hex/colon only, no shell metacharacters).
+ */
+export function validateStrictIpv6(raw: string | undefined | null): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const candidate = raw.trim().toLowerCase().replace(/\[:\]/g, ':');
+  if (!candidate || candidate.length > 45 || DANGEROUS_PS_CHARS_REGEX.test(candidate)) return null;
+  if (!/^[0-9a-f:]+$/.test(candidate) || !candidate.includes(':')) return null;
+  const doubleColons = (candidate.match(/::/g) || []).length;
+  if (doubleColons > 1 || candidate.includes(':::')) return null;
+  const groups = candidate.split(':').filter(Boolean);
+  if (!groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return null;
+  if (doubleColons === 0 && groups.length !== 8) return null;
+  if (doubleColons === 1 && (groups.length === 0 || groups.length > 7)) return null;
+  if (
+    candidate === '::1' ||
+    candidate === '::' ||
+    candidate.startsWith('fe80:') ||
+    candidate.startsWith('fc') ||
+    candidate.startsWith('fd')
+  ) {
+    return null;
+  }
+  return candidate;
+}
+
+/**
+ * Strictly validates a SHA-256 hash (64 lowercase hexadecimal characters only).
+ */
+export function validateStrictSha256(raw: string | undefined | null): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const candidate = raw.trim().toLowerCase();
+  if (!STRICT_SHA256_REGEX.test(candidate)) return null;
   return candidate;
 }
 
@@ -208,6 +247,38 @@ export function buildDeterministicRemediationTemplates(params: {
     )
   ).slice(0, 5);
 
+  const rawIpCandidates = [
+    ...(params.localPre.rawIps ?? []),
+    ...(params.localPre.rawIpv6s ?? []),
+  ];
+  const validatedIps = Array.from(
+    new Set(
+      rawIpCandidates
+        .map((ip) => validateStrictIpv4(ip) ?? validateStrictIpv6(ip))
+        .filter((ip): ip is string => Boolean(ip))
+    )
+  ).slice(0, 5);
+  const ipRejected = rawIpCandidates.some(
+    (ip) => ip && !validateStrictIpv4(ip) && !validateStrictIpv6(ip) && DANGEROUS_PS_CHARS_REGEX.test(ip)
+  );
+
+  const rawHashCandidates = Array.from(
+    new Set([
+      ...(params.localPre.rawHashes ?? []),
+      ...(params.localPre.attachments ?? []).map((a) => a.sha256),
+    ])
+  );
+  const validatedHashes = Array.from(
+    new Set(
+      rawHashCandidates
+        .map((h) => validateStrictSha256(h))
+        .filter((h): h is string => Boolean(h))
+    )
+  ).slice(0, 5);
+  const hashRejected = rawHashCandidates.some(
+    (h) => h && !validateStrictSha256(h) && DANGEROUS_PS_CHARS_REGEX.test(h)
+  );
+
   const rejectedNotes: string[] = [];
   if (subjectCheck.hadUnsafeCharacters) {
     rejectedNotes.push(
@@ -222,6 +293,16 @@ export function buildDeterministicRemediationTemplates(params: {
   if (replyToRejected) {
     rejectedNotes.push(
       'Reply-To address failed strict RFC/character validation and was excluded from generated templates.'
+    );
+  }
+  if (ipRejected) {
+    rejectedNotes.push(
+      'One or more IP indicators failed strict IPv4/IPv6 allowlist validation and were excluded from generated templates.'
+    );
+  }
+  if (hashRejected) {
+    rejectedNotes.push(
+      'One or more hash indicators failed strict SHA-256 hex allowlist validation and were excluded from generated templates.'
     );
   }
   const validationNotice = rejectedNotes.length > 0 ? rejectedNotes.join(' ') : undefined;
@@ -268,7 +349,7 @@ export function buildDeterministicRemediationTemplates(params: {
       validationNotice,
     });
 
-    // 2. ERADICATE: Tenant Block List with native -WhatIf simulation
+    // 2. ERADICATE: Tenant Allow/Block List (Sender/Domain, FileHash SHA-256, and IP) with native -WhatIf simulation
     const blockEntries =
       validatedDomains.length > 0
         ? validatedDomains
@@ -276,20 +357,46 @@ export function buildDeterministicRemediationTemplates(params: {
           ? [validFromEmail]
           : [];
 
-    if (blockEntries.length > 0) {
-      const formattedEntries = blockEntries.map((entry) => `'${entry}'`).join(',');
-      const simBlock = assertSafePowerShellTemplate(
-        [
-          '# STEP 1 (SAFE -WhatIf SIMULATION) — Validates block-list entries without modifying tenant policy',
-          `New-TenantAllowBlockListItems -ListType Sender -Block -Entries ${formattedEntries} -Notes 'Confirmed phishing (${safeTechnique})' -WhatIf`,
-        ].join('\n')
-      );
-      const liveBlock = assertSafePowerShellTemplate(
-        [
-          '# ANALYST REVIEW REQUIRED — Verify domains/senders are not legitimate partners before confirming',
-          `New-TenantAllowBlockListItems -ListType Sender -Block -Entries ${formattedEntries} -Notes 'Confirmed phishing (${safeTechnique})' -Confirm:$true`,
-        ].join('\n')
-      );
+    if (blockEntries.length > 0 || validatedHashes.length > 0 || validatedIps.length > 0) {
+      const simLines: string[] = [
+        '# STEP 1 (SAFE -WhatIf SIMULATION) — Validates tenant block entries without modifying policy',
+      ];
+      const liveLines: string[] = [
+        '# ANALYST REVIEW REQUIRED — Verify all indicators are non-legitimate before confirming',
+      ];
+
+      if (blockEntries.length > 0) {
+        const formattedEntries = blockEntries.map((entry) => `'${entry}'`).join(',');
+        simLines.push(
+          `New-TenantAllowBlockListItems -ListType Sender -Block -Entries ${formattedEntries} -Notes 'Confirmed phishing (${safeTechnique})' -WhatIf`
+        );
+        liveLines.push(
+          `New-TenantAllowBlockListItems -ListType Sender -Block -Entries ${formattedEntries} -Notes 'Confirmed phishing (${safeTechnique})' -Confirm:$true`
+        );
+      }
+
+      if (validatedHashes.length > 0) {
+        const formattedHashes = validatedHashes.map((h) => `'${h}'`).join(',');
+        simLines.push(
+          `New-TenantAllowBlockListItems -ListType FileHash -Block -Entries ${formattedHashes} -Notes 'Phishing attachment SHA-256 (${safeTechnique})' -WhatIf`
+        );
+        liveLines.push(
+          `New-TenantAllowBlockListItems -ListType FileHash -Block -Entries ${formattedHashes} -Notes 'Phishing attachment SHA-256 (${safeTechnique})' -Confirm:$true`
+        );
+      }
+
+      if (validatedIps.length > 0) {
+        const formattedIps = validatedIps.map((ip) => `'${ip}'`).join(',');
+        simLines.push(
+          `Set-HostedConnectionFilterPolicy -Identity Default -IPBlockList @{Add=${formattedIps}} -WhatIf`
+        );
+        liveLines.push(
+          `Set-HostedConnectionFilterPolicy -Identity Default -IPBlockList @{Add=${formattedIps}} -Confirm:$true`
+        );
+      }
+
+      const simBlock = assertSafePowerShellTemplate(simLines.join('\n'));
+      const liveBlock = assertSafePowerShellTemplate(liveLines.join('\n'));
 
       templates.set('ERADICATE', {
         phase: 'ERADICATE',

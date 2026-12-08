@@ -62,11 +62,16 @@ export function SiemQueriesCard({ queries }: SiemQueriesCardProps) {
         <div className="flex items-center gap-2.5">
           <Terminal className="h-4 w-4 text-cyan-400" aria-hidden="true" />
           <div>
-            <h3 className="text-sm font-semibold text-slate-100">
-              Cross-Platform SIEM Threat Hunt Queries
-            </h3>
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="text-sm font-semibold text-slate-100">
+                Cross-Platform SIEM Threat Hunt Queries
+              </h3>
+              <span className="inline-flex items-center rounded-full border border-amber-500/35 bg-amber-500/10 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
+                Unexecuted Analyst Guidance · Review Before Running
+              </span>
+            </div>
             <p className="text-xs text-slate-400">
-              Raw (non-defanged) syntax preserved inside non-clickable code blocks for immediate tenant-wide log execution.
+              Un-defanged, query-injection-escaped indicators preserved inside non-clickable code blocks. Validate lookback windows and scope before running in production.
             </p>
           </div>
         </div>
@@ -119,11 +124,14 @@ export function SiemQueriesCard({ queries }: SiemQueriesCardProps) {
 
       {/* Query Code Block */}
       <div className="mt-3 rounded-lg border border-[#1F2937] bg-[#0B0F19]">
-        <div className="flex items-center justify-between border-b border-[#1F2937] px-3.5 py-2 text-[11px] text-slate-400">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1F2937] px-3.5 py-2 text-[11px] text-slate-400">
           <span className="font-medium text-slate-300">{currentTab.label}</span>
+          <span className="font-mono text-amber-300/90">
+            Read-Only Template · Not Executed Automatically
+          </span>
           <span className="font-mono text-slate-500">{currentTab.schemaHint}</span>
         </div>
-        <pre className="max-h-64 overflow-x-auto p-4 font-mono text-xs leading-relaxed text-cyan-100 select-all">
+        <pre className="max-h-72 overflow-x-auto p-4 font-mono text-xs leading-relaxed text-cyan-100 select-all">
           <code>{currentQuery}</code>
         </pre>
       </div>

@@ -59,7 +59,8 @@ const ALLOWED_IMAGE_TYPES: Array<ScreenshotPayload['mimeType']> = [
   'image/jpeg',
   'image/webp',
 ];
-const MAX_IMAGE_BYTES = 6.5 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 2.75 * 1024 * 1024;
+const MAX_EML_BYTES = 3.5 * 1024 * 1024;
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -99,8 +100,8 @@ export function EvidenceIngestionPanel({
   const processEmlFile = useCallback(
     (file: File) => {
       setUploadError(null);
-      if (file.size > 5 * 1024 * 1024) {
-        setUploadError('Email file exceeds 5 MB maximum upload size.');
+      if (file.size > MAX_EML_BYTES) {
+        setUploadError('Email file exceeds 3.5 MB maximum upload size.');
         return;
       }
 
@@ -133,7 +134,7 @@ export function EvidenceIngestionPanel({
         return;
       }
       if (file.size > MAX_IMAGE_BYTES) {
-        setUploadError('Screenshot exceeds 6.5 MB size limit.');
+        setUploadError('Screenshot exceeds 2.75 MB size limit (4 MB API payload cap).');
         return;
       }
 
@@ -635,7 +636,7 @@ export function EvidenceIngestionPanel({
 
       {/* Security Guardrails Info Strip (Quiet, functional reference) */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-slate-500">
-        <span>XML containment active (&lt;untrusted_email_data&gt;)</span>
+        <span>XML containment active (&lt;untrusted_email_evidence&gt;)</span>
         <span aria-hidden="true">·</span>
         <span>Zero-click IoC defanging enforced</span>
         <span aria-hidden="true">·</span>

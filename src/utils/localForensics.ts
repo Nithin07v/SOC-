@@ -1,10 +1,15 @@
 import type {
   AnalysisMode,
+  AttachmentMetadata,
   AuthCheckStatus,
+  DmarcPolicy,
   ExtractedIoC,
+  IncidentPriority,
+  MitreAttackRef,
   OrganizationContext,
   QuotaExhaustedReason,
   RemediationStep,
+  ReportSeverity,
   TriageReport,
   VerdictType,
 } from '../types/triage.ts';
@@ -12,7 +17,10 @@ import {
   defangIoCValue,
   defangNarrativeText,
   sanitizeAndScanPromptInjection,
+  type PromptInjectionExtraInputs,
 } from './defang.ts';
+import { parseEmlFileContent, sha256String } from './emlParser.ts';
+import { buildDeterministicSiemQueries } from './siemQueries.ts';
 
 const KNOWN_THIRD_PARTY_ESPS = [
   'sendgrid.net',
@@ -73,35 +81,79 @@ const SUSPICIOUS_TLDS = new Set([
   'buzz',
 ]);
 
+const HIGH_RISK_ATTACHMENT_EXTS = new Set([
+  'exe',
+  'scr',
+  'bat',
+  'cmd',
+  'ps1',
+  'vbs',
+  'vbe',
+  'js',
+  'jse',
+  'wsf',
+  'hta',
+  'lnk',
+  'iso',
+  'img',
+  'vhd',
+  'msi',
+  'dll',
+  'docm',
+  'xlsm',
+  'pptm',
+  'html',
+  'htm',
+  'svg',
+  'one',
+]);
+
 export interface LocalPreExtractionSummary {
   subject: string;
   fromAddress: string;
+  toAddress: string;
+  ccAddress: string;
   replyToAddress: string;
   returnPath: string;
+  dateHeader: string;
+  messageId: string;
+  receivedChain: string[];
   spf: AuthCheckStatus;
   dkim: AuthCheckStatus;
   dmarc: AuthCheckStatus;
+  dmarcPolicy: DmarcPolicy;
+  spfAligned: boolean;
+  dkimAligned: boolean;
+  dkimSigningDomain: string;
+  dkimHeaderPresent: boolean;
+  dkimVerificationNote: string;
   originatingIp: string;
   rawUrls: string[];
   rawDomains: string[];
   rawIps: string[];
+  rawIpv6s: string[];
   rawHashes: string[];
+  attachments: AttachmentMetadata[];
+  bodySha256: string;
   promptInjectionDetected: boolean;
   promptInjectionReasons: string[];
   vipImpersonated: string | null;
   thirdPartyEspDetected: string | null;
   ruleHits: string[];
+  hasNonSpfThreatSignals: boolean;
 }
 
 function parseHeadersMap(rawHeaders: string): {
   single: Record<string, string>;
   receivedLines: string[];
   authResultsLines: string[];
+  dkimSignatureLines: string[];
 } {
   const unfolded = rawHeaders.replace(/\r?\n[ \t]+/g, ' ');
   const single: Record<string, string> = {};
   const receivedLines: string[] = [];
   const authResultsLines: string[] = [];
+  const dkimSignatureLines: string[] = [];
 
   for (const line of unfolded.split(/\r?\n/)) {
     const colonIdx = line.indexOf(':');
@@ -115,12 +167,15 @@ function parseHeadersMap(rawHeaders: string): {
     if (key === 'authentication-results' || key === 'arc-authentication-results') {
       authResultsLines.push(val);
     }
+    if (key === 'dkim-signature') {
+      dkimSignatureLines.push(val);
+    }
     if (!single[key]) {
       single[key] = val;
     }
   }
 
-  return { single, receivedLines, authResultsLines };
+  return { single, receivedLines, authResultsLines, dkimSignatureLines };
 }
 
 function extractEmailAddress(headerVal: string): string {
@@ -140,17 +195,46 @@ function extractDomainFromEmail(email: string): string {
   return idx > -1 ? email.slice(idx + 1).toLowerCase().replace(/[^a-z0-9.-]/g, '') : '';
 }
 
+/**
+ * Extracts organizational domain (eTLD+1 approximation) for DMARC relaxed alignment checks.
+ */
+function getOrganizationalDomain(domain: string): string {
+  const clean = domain.trim().toLowerCase().replace(/^\.+|\.+$/g, '');
+  const parts = clean.split('.').filter(Boolean);
+  if (parts.length <= 2) return clean;
+  const twoPartTlds = new Set(['co.uk', 'org.uk', 'com.au', 'co.jp', 'com.br', 'co.in', 'com.sg']);
+  const lastTwo = `${parts[parts.length - 2]}.${parts[parts.length - 1]}`;
+  if (twoPartTlds.has(lastTwo) && parts.length >= 3) {
+    return `${parts[parts.length - 3]}.${lastTwo}`;
+  }
+  return lastTwo;
+}
+
+function domainsAlignRelaxed(domainA: string, domainB: string): boolean {
+  if (!domainA || !domainB) return false;
+  return getOrganizationalDomain(domainA) === getOrganizationalDomain(domainB);
+}
+
+/**
+ * Explicitly parses SPF, DKIM, and DMARC status tokens from Authentication-Results / Received-SPF,
+ * preserving TEMPERROR and PERMERROR without collapsing them.
+ */
 function parseAuthMechanism(
   authText: string,
   receivedSpf: string,
   mechanism: 'spf' | 'dkim' | 'dmarc'
 ): AuthCheckStatus {
-  const regex = new RegExp(`\\b${mechanism}\\s*=\\s*(pass|fail|softfail|neutral|none|temperror|permerror|hardfail)`, 'i');
+  const regex = new RegExp(
+    `\\b${mechanism}\\s*=\\s*(pass|fail|softfail|neutral|none|temperror|permerror|hardfail)`,
+    'i'
+  );
   const match = authText.match(regex);
   let raw = match?.[1]?.toLowerCase() || '';
 
   if (!raw && mechanism === 'spf' && receivedSpf) {
-    const spfLead = receivedSpf.trim().match(/^(pass|fail|softfail|neutral|none|temperror|permerror)/i);
+    const spfLead = receivedSpf
+      .trim()
+      .match(/^(pass|fail|softfail|neutral|none|temperror|permerror)/i);
     if (spfLead?.[1]) raw = spfLead[1].toLowerCase();
   }
 
@@ -159,18 +243,61 @@ function parseAuthMechanism(
       return 'PASS';
     case 'fail':
     case 'hardfail':
-    case 'permerror':
       return 'FAIL';
     case 'softfail':
       return 'SOFTFAIL';
     case 'neutral':
-    case 'temperror':
       return 'NEUTRAL';
     case 'none':
       return 'NONE';
+    case 'temperror':
+      return 'TEMPERROR';
+    case 'permerror':
+      return 'PERMERROR';
     default:
       return 'UNKNOWN';
   }
+}
+
+function parseDmarcPolicy(authText: string): DmarcPolicy {
+  // Matches policy tokens such as "policy.published-domain-policy=reject", "(p=quarantine ...)", or "p=none"
+  const explicitPolicy = authText.match(
+    /\bdmarc\s*=[^;]*?(?:\bp\s*=|policy\.[^=\s;]+?=)\s*(none|quarantine|reject)\b/i
+  );
+  const fallbackPolicy = explicitPolicy ?? authText.match(/\(\s*p\s*=\s*(none|quarantine|reject)\b/i);
+  const raw = fallbackPolicy?.[1]?.toLowerCase();
+  if (raw === 'none' || raw === 'quarantine' || raw === 'reject') {
+    return raw;
+  }
+  return 'unknown';
+}
+
+function extractDkimSigningDomain(authText: string, dkimSignatureLines: string[]): string {
+  const fromAuth = authText.match(/\bdkim\s*=[^;]*?\bheader\.d\s*=\s*([a-z0-9.-]+\.[a-z]{2,})/i);
+  if (fromAuth?.[1]) {
+    return fromAuth[1].trim().toLowerCase();
+  }
+  for (const sig of dkimSignatureLines) {
+    const dMatch = sig.match(/(?:^|[;\s])d\s*=\s*([a-z0-9.-]+\.[a-z]{2,})/i);
+    if (dMatch?.[1]) {
+      return dMatch[1].trim().toLowerCase();
+    }
+  }
+  return '';
+}
+
+function extractSpfMailFromDomain(authText: string, receivedSpf: string, returnPathDomain: string): string {
+  const fromAuth = authText.match(
+    /\bspf\s*=[^;]*?\bsmtp\.mailfrom\s*=\s*(?:[^@\s;]+@)?([a-z0-9.-]+\.[a-z]{2,})/i
+  );
+  if (fromAuth?.[1]) return fromAuth[1].trim().toLowerCase();
+
+  const fromRecSpf = receivedSpf.match(
+    /\b(?:envelope-from|smtp\.mailfrom)\s*=\s*(?:[^@\s;]+@)?([a-z0-9.-]+\.[a-z]{2,})/i
+  );
+  if (fromRecSpf?.[1]) return fromRecSpf[1].trim().toLowerCase();
+
+  return returnPathDomain;
 }
 
 function isPrivateOrReservedIpv4(ip: string): boolean {
@@ -186,33 +313,66 @@ function isPrivateOrReservedIpv4(ip: string): boolean {
   return false;
 }
 
-function extractOriginatingIp(
+function isPrivateOrReservedIpv6(ip: string): boolean {
+  const lower = ip.trim().toLowerCase();
+  if (
+    lower === '::1' ||
+    lower === '::' ||
+    lower.startsWith('fe80:') ||
+    lower.startsWith('fc') ||
+    lower.startsWith('fd') ||
+    lower.startsWith('::ffff:127.') ||
+    lower.startsWith('::ffff:10.') ||
+    lower.startsWith('::ffff:192.168.')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function extractOriginatingIps(
   single: Record<string, string>,
   receivedLines: string[]
-): string {
-  const ipv4Regex = /\b((?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})\b/g;
+): { primaryIp: string; ipv4s: string[]; ipv6s: string[] } {
+  const ipv4Regex =
+    /\b((?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})\b/g;
+  const ipv6Regex = /\b([0-9a-fA-F]{1,4}(?::[0-9a-fA-F]{0,4}){2,7})\b/g;
 
   const candidates: string[] = [];
-  if (single['x-originating-ip']) {
-    candidates.push(single['x-originating-ip']);
-  }
-  if (single['received-spf']) {
-    candidates.push(single['received-spf']);
-  }
-  // Oldest external Received hop first (bottom of headers)
+  if (single['x-originating-ip']) candidates.push(single['x-originating-ip']);
+  if (single['received-spf']) candidates.push(single['received-spf']);
   for (let i = receivedLines.length - 1; i >= 0; i -= 1) {
     candidates.push(receivedLines[i]);
   }
 
+  const ipv4Set = new Set<string>();
+  const ipv6Set = new Set<string>();
+
   for (const text of candidates) {
-    const matches = text.match(ipv4Regex) || [];
-    for (const ip of matches) {
+    for (const ip of text.match(ipv4Regex) || []) {
       if (!isPrivateOrReservedIpv4(ip)) {
-        return ip;
+        ipv4Set.add(ip);
+      }
+    }
+    for (const ip6 of text.match(ipv6Regex) || []) {
+      // Avoid matching HH:MM:SS timestamps
+      if (/^\d{1,2}:\d{2}:\d{2}$/.test(ip6)) continue;
+      const doubleColons = (ip6.match(/::/g) || []).length;
+      if (doubleColons > 1) continue;
+      const groups = ip6.split(':').filter(Boolean);
+      if (!groups.every((g) => /^[0-9a-fA-F]{1,4}$/.test(g))) continue;
+      if (doubleColons === 0 && groups.length !== 8) continue;
+      if (doubleColons === 1 && (groups.length < 2 || groups.length > 7)) continue;
+      if (!isPrivateOrReservedIpv6(ip6)) {
+        ipv6Set.add(ip6.toLowerCase());
       }
     }
   }
-  return '';
+
+  const ipv4s = Array.from(ipv4Set);
+  const ipv6s = Array.from(ipv6Set);
+  const primaryIp = ipv4s[0] || ipv6s[0] || '';
+  return { primaryIp, ipv4s, ipv6s };
 }
 
 function extractRawUrlsAndRedirects(text: string): string[] {
@@ -225,7 +385,7 @@ function extractRawUrlsAndRedirects(text: string): string[] {
     if (cleaned.length < 10) continue;
     found.add(cleaned);
 
-    // Inspect query parameters for nested redirect URLs
+    // Passive URL query inspection ONLY — never make live HTTP requests
     try {
       const parsed = new URL(cleaned);
       for (const [, val] of parsed.searchParams.entries()) {
@@ -241,14 +401,17 @@ function extractRawUrlsAndRedirects(text: string): string[] {
   return Array.from(found).slice(0, 25);
 }
 
-function extractFileHashes(text: string): string[] {
+function extractFileHashes(text: string, attachments: AttachmentMetadata[]): string[] {
   const hashes = new Set<string>();
+  for (const att of attachments) {
+    if (att.sha256) hashes.add(att.sha256.toLowerCase());
+  }
   const sha256 = text.match(/\b[a-fA-F0-9]{64}\b/g) || [];
   const md5 = text.match(/\b[a-fA-F0-9]{32}\b/g) || [];
   for (const h of [...sha256, ...md5]) {
     hashes.add(h.toLowerCase());
   }
-  return Array.from(hashes).slice(0, 10);
+  return Array.from(hashes).slice(0, 15);
 }
 
 function findThirdPartyEsp(domain: string): string | null {
@@ -275,120 +438,80 @@ function extractBrandRoot(companyDomain: string): string {
   return firstLabel.length >= 4 ? firstLabel : '';
 }
 
-function escapeSplunkValue(val: string): string {
-  return val.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+function getFileExtension(filename: string): string {
+  const idx = filename.lastIndexOf('.');
+  return idx > -1 ? filename.slice(idx + 1).trim().toLowerCase() : '';
 }
 
-function escapeKqlValue(val: string): string {
-  return val.replace(/'/g, "''");
+function hasHighRiskAttachment(attachments: AttachmentMetadata[]): boolean {
+  return attachments.some((a) => {
+    const ext = getFileExtension(a.filename);
+    const hasDoubleExt = /\.[a-z0-9]{2,4}\.(?:exe|scr|js|vbs|ps1|bat|cmd|lnk|hta|iso)$/i.test(
+      a.filename
+    );
+    return HIGH_RISK_ATTACHMENT_EXTS.has(ext) || hasDoubleExt;
+  });
 }
 
-function buildLocalSiemQueries(params: {
-  fromEmail: string;
-  replyToEmail: string;
-  originatingIp: string;
-  domains: string[];
-  urls: string[];
-}): { splunkSpl: string; sentinelKql: string; wazuhOpenSearch: string } {
-  const senderTerms = Array.from(
-    new Set([params.fromEmail, params.replyToEmail].filter(Boolean))
-  );
-  const domains = params.domains.slice(0, 5);
-  const urls = params.urls.slice(0, 3);
-  const ip = params.originatingIp;
-
-  // 1. Splunk SPL (CIM Email / Web datamodels) — RAW values intentionally preserved
-  const splunkEmailFilters: string[] = [];
-  for (const s of senderTerms) {
-    splunkEmailFilters.push(`All_Email.src_user="${escapeSplunkValue(s)}"`);
+function extractInlineAttachmentMetadataFromText(body: string): AttachmentMetadata[] {
+  const results: AttachmentMetadata[] = [];
+  const lineRegex =
+    /Attachment:\s*([^\n|]+?)\s*\|\s*Type:\s*([^\n|]+?)\s*\|\s*Size:\s*(\d+)\s*bytes\s*\|\s*SHA-256:\s*([a-f0-9]{64})/gi;
+  let match: RegExpExecArray | null;
+  while ((match = lineRegex.exec(body)) !== null) {
+    results.push({
+      filename: match[1].trim(),
+      contentType: match[2].trim().toLowerCase(),
+      disposition: 'attachment',
+      sizeBytes: Number(match[3]) || 0,
+      sha256: match[4].toLowerCase(),
+    });
   }
-  for (const d of domains) {
-    splunkEmailFilters.push(`All_Email.src_user="*@${escapeSplunkValue(d)}"`);
-  }
-  if (ip) {
-    splunkEmailFilters.push(`All_Email.src="${escapeSplunkValue(ip)}"`);
-  }
-
-  const splunkWebFilters: string[] = [];
-  for (const d of domains) {
-    splunkWebFilters.push(`Web.url="*${escapeSplunkValue(d)}*"`);
-  }
-  if (ip) {
-    splunkWebFilters.push(`Web.dest="${escapeSplunkValue(ip)}"`);
-  }
-
-  const splunkEmailQuery = `| tstats summariesonly=t count values(All_Email.recipient) as recipients values(All_Email.subject) as subjects from datamodel=Email where (${splunkEmailFilters.length > 0 ? splunkEmailFilters.join(' OR ') : 'All_Email.action=*'}) by All_Email.src_user All_Email.src _time span=1h\n| sort -count`;
-
-  const splunkWebQuery =
-    splunkWebFilters.length > 0
-      ? `\n\n// Web Proxy / Click-Through Hunt (CIM Web Datamodel)\n| tstats summariesonly=t count values(Web.user) as users values(Web.url) as urls from datamodel=Web where (${splunkWebFilters.join(' OR ')}) by Web.src Web.dest _time span=1h\n| sort -count`
-      : '';
-
-  // 2. Microsoft Sentinel KQL (EmailEvents & EmailUrlInfo) — RAW values preserved
-  const kqlSenderList = senderTerms.map((s) => `'${escapeKqlValue(s)}'`).join(', ');
-  const kqlDomainList = domains.map((d) => `'${escapeKqlValue(d)}'`).join(', ');
-  const kqlUrlList = urls.map((u) => `'${escapeKqlValue(u)}'`).join(', ');
-
-  const kqlEmailClauses: string[] = [];
-  if (kqlSenderList) {
-    kqlEmailClauses.push(`SenderFromAddress in~ (${kqlSenderList})`);
-  }
-  if (kqlDomainList) {
-    kqlEmailClauses.push(`SenderFromDomain in~ (${kqlDomainList})`);
-  }
-  if (ip) {
-    kqlEmailClauses.push(`SenderIPv4 == '${escapeKqlValue(ip)}'`);
-  }
-
-  const kqlUrlSection =
-    domains.length > 0 || urls.length > 0
-      ? `\n\n// Associated URL Exposure Hunt\nEmailUrlInfo\n| where Timestamp > ago(7d)\n| where ${[
-          kqlDomainList ? `UrlDomain in~ (${kqlDomainList})` : '',
-          kqlUrlList ? `Url in~ (${kqlUrlList})` : '',
-        ]
-          .filter(Boolean)
-          .join(' or ')}\n| join kind=inner (EmailEvents | where Timestamp > ago(7d)) on NetworkMessageId\n| project Timestamp, RecipientEmailAddress, SenderFromAddress, Subject, Url, UrlDomain, DeliveryAction`
-      : '';
-
-  const sentinelKql = `EmailEvents\n| where Timestamp > ago(7d)\n| where ${kqlEmailClauses.length > 0 ? kqlEmailClauses.join(' or ') : 'isnotempty(SenderFromAddress)'}\n| project Timestamp, NetworkMessageId, RecipientEmailAddress, SenderFromAddress, SenderFromDomain, SenderIPv4, Subject, DeliveryAction, ThreatTypes\n| sort by Timestamp desc${kqlUrlSection}`;
-
-  // 3. Wazuh / OpenSearch (data.* schema) — RAW values preserved
-  const wazuhClauses: string[] = [];
-  for (const s of senderTerms) {
-    wazuhClauses.push(`data.mail.from:"${escapeSplunkValue(s)}"`);
-  }
-  for (const d of domains) {
-    wazuhClauses.push(`data.url:*${d}* OR data.dns.question.name:"${escapeSplunkValue(d)}"`);
-  }
-  if (ip) {
-    wazuhClauses.push(`data.srcip:"${escapeSplunkValue(ip)}" OR data.dstip:"${escapeSplunkValue(ip)}"`);
-  }
-
-  const wazuhOpenSearch = `(rule.groups:("mail" OR "email" OR "web" OR "proxy" OR "dns")) AND (${wazuhClauses.length > 0 ? wazuhClauses.join(' OR ') : 'data.mail.from:*'})`;
-
-  return {
-    splunkSpl: `${splunkEmailQuery}${splunkWebQuery}`,
-    sentinelKql,
-    wazuhOpenSearch,
-  };
+  return results;
 }
 
 /**
- * Runs zero-API-cost deterministic email header, IoC, alignment, BEC, and phishing checks.
+ * Runs zero-API-cost, zero-network deterministic email parsing, header/auth forensics,
+ * MIME attachment hashing, URL/domain/IP extraction, and prompt-injection scanning.
  */
 export function runLocalPreExtraction(
   headers: string,
   body: string,
-  orgContext: OrganizationContext
+  orgContext: OrganizationContext,
+  extra?: PromptInjectionExtraInputs
 ): LocalPreExtractionSummary {
-  const { single, receivedLines, authResultsLines } = parseHeadersMap(headers);
+  // If raw .eml content (headers + MIME boundary) was pasted directly, parse attachments passively too
+  let effectiveHeaders = headers || '';
+  let effectiveBody = body || '';
+  let attachments: AttachmentMetadata[] = [];
+
+  if (/^content-type:\s*multipart\//im.test(effectiveHeaders) && effectiveBody) {
+    const parsedEml = parseEmlFileContent(`${effectiveHeaders}\n\n${effectiveBody}`);
+    attachments = parsedEml.attachments;
+  } else if (!effectiveHeaders.trim() && /^(?:from|received|return-path):/im.test(effectiveBody)) {
+    const parsedEml = parseEmlFileContent(effectiveBody);
+    effectiveHeaders = parsedEml.headers;
+    effectiveBody = parsedEml.body;
+    attachments = parsedEml.attachments;
+  }
+
+  if (attachments.length === 0 && effectiveBody.includes('EXTRACTED ATTACHMENT METADATA')) {
+    attachments = extractInlineAttachmentMetadataFromText(effectiveBody);
+  }
+
+  const { single, receivedLines, authResultsLines, dkimSignatureLines } =
+    parseHeadersMap(effectiveHeaders);
   const combinedAuth = authResultsLines.join(' ; ');
   const receivedSpf = single['received-spf'] || '';
 
   const subject = single['subject'] || '';
   const fromHeader = single['from'] || '';
+  const toHeader = single['to'] || '';
+  const ccHeader = single['cc'] || '';
   const replyToHeader = single['reply-to'] || '';
   const returnPathHeader = single['return-path'] || '';
+  const dateHeader = single['date'] || '';
+  const messageId = single['message-id'] || '';
 
   const fromEmail = extractEmailAddress(fromHeader);
   const replyToEmail = extractEmailAddress(replyToHeader);
@@ -401,20 +524,53 @@ export function runLocalPreExtraction(
   const spf = parseAuthMechanism(combinedAuth, receivedSpf, 'spf');
   const dkim = parseAuthMechanism(combinedAuth, receivedSpf, 'dkim');
   const dmarc = parseAuthMechanism(combinedAuth, receivedSpf, 'dmarc');
-  const originatingIp = extractOriginatingIp(single, receivedLines);
+  const dmarcPolicy = parseDmarcPolicy(combinedAuth);
 
-  const rawUrls = extractRawUrlsAndRedirects(`${headers}\n${body}`);
-  const rawHashes = extractFileHashes(`${headers}\n${body}`);
+  const dkimSigningDomain = extractDkimSigningDomain(combinedAuth, dkimSignatureLines);
+  const spfDomain = extractSpfMailFromDomain(combinedAuth, receivedSpf, returnPathDomain);
+  const spfAligned = Boolean(
+    spf === 'PASS' && fromDomain && spfDomain && domainsAlignRelaxed(fromDomain, spfDomain)
+  );
+  const dkimAligned = Boolean(
+    dkim === 'PASS' &&
+      fromDomain &&
+      dkimSigningDomain &&
+      domainsAlignRelaxed(fromDomain, dkimSigningDomain)
+  );
+
+  // CRITICAL FORENSIC INVARIANT: Never claim cryptographic DKIM verification from header strings alone
+  const dkimHeaderPresent = dkimSignatureLines.length > 0;
+  let dkimVerificationNote: string;
+  if (dkim !== 'UNKNOWN') {
+    dkimVerificationNote = `Header-reported only (Authentication-Results reported dkim=${dkim.toLowerCase()}${dkimSigningDomain ? `, d=${dkimSigningDomain}` : ''}). Cryptographic RSA/Ed25519 signature and DNS public-key verification were NOT performed locally.`;
+  } else if (dkimHeaderPresent) {
+    dkimVerificationNote = `DKIM-Signature header present (${dkimSigningDomain ? `d=${dkimSigningDomain}` : 'signing domain unspecified'}), but no Authentication-Results record was supplied; cryptographic verification was NOT performed locally.`;
+  } else {
+    dkimVerificationNote =
+      'No DKIM-Signature or Authentication-Results DKIM status present in supplied headers.';
+  }
+
+  const { primaryIp: originatingIp, ipv4s, ipv6s } = extractOriginatingIps(single, receivedLines);
+
+  const ocrText = extra?.ocrText ?? '';
+  const qrStrings = extra?.decodedQrStrings ?? [];
+  const allScanText = [effectiveHeaders, effectiveBody, ocrText, ...qrStrings].join('\n');
+
+  const rawUrls = extractRawUrlsAndRedirects(allScanText);
+  const rawHashes = extractFileHashes(allScanText, attachments);
 
   const domainSet = new Set<string>();
-  const ipSet = new Set<string>();
-  if (originatingIp) ipSet.add(originatingIp);
+  const ipSet = new Set<string>(ipv4s);
+  const ipv6Set = new Set<string>(ipv6s);
 
   for (const urlStr of rawUrls) {
     try {
       const u = new URL(urlStr);
       if (/^\d{1,3}(\.\d{1,3}){3}$/.test(u.hostname)) {
         if (!isPrivateOrReservedIpv4(u.hostname)) ipSet.add(u.hostname);
+      } else if (u.hostname.startsWith('[') && u.hostname.endsWith(']')) {
+        const bare6 = u.hostname.slice(1, -1).toLowerCase();
+        if (!isPrivateOrReservedIpv6(bare6)) ipv6Set.add(bare6);
       } else if (u.hostname) {
         domainSet.add(u.hostname.toLowerCase());
       }
@@ -429,21 +585,30 @@ export function runLocalPreExtraction(
     }
   }
 
-  const injectionScan = sanitizeAndScanPromptInjection(headers, body);
+  const injectionScan = sanitizeAndScanPromptInjection(effectiveHeaders, effectiveBody, {
+    ocrText,
+    decodedQrStrings: qrStrings,
+    attachmentFilenames: attachments.map((a) => a.filename),
+  });
   const thirdPartyEspDetected = findThirdPartyEsp(returnPathDomain);
 
-  // Check VIP Executive impersonation
-  const combinedLower = `${fromHeader}\n${subject}\n${body}`.toLowerCase();
+  // Check VIP Executive impersonation (INCLUDING possible compromised internal account under DMARC PASS!)
+  const combinedLower = `${fromHeader}\n${subject}\n${effectiveBody}\n${ocrText}`.toLowerCase();
+  const becLureCheck =
+    /\b(gift\s*card|apple\s+gift|visa\s+gift|wire\s+transfer|bank\s+details|routing\s+number|direct\s+deposit|payroll\s+change|w-?2\s+form|quick\s+(confidential\s+)?favor|can'?t\s+take\s+phone\s+calls|reply\s+by\s+email\s+only|scratch\s+off|redemption\s+code|keep\s+this\s+confidential|reimbursement\s+voucher)\b/i.test(
+      combinedLower
+    );
+
   let vipImpersonated: string | null = null;
   for (const vip of orgContext.vipExecutives) {
     const nameLower = vip.name.trim().toLowerCase();
     if (nameLower.length >= 4 && combinedLower.includes(nameLower)) {
-      // Flag impersonation if sender is not from official company domain or Reply-To diverges externally
       const senderIsInternal =
         fromDomain && isSameOrSubdomain(fromDomain, orgContext.companyDomain) && dmarc === 'PASS';
       const replyToExternal =
         replyToDomain && !isSameOrSubdomain(replyToDomain, orgContext.companyDomain);
-      if (!senderIsInternal || replyToExternal) {
+      // Flag external/unaligned VIP reference OR internal VIP with BEC financial/secrecy lure (compromised account check)
+      if (!senderIsInternal || replyToExternal || becLureCheck) {
         vipImpersonated = `${vip.name} (${vip.title})`;
         break;
       }
@@ -451,55 +616,124 @@ export function runLocalPreExtraction(
   }
 
   const ruleHits: string[] = [];
+  let hasNonSpfThreatSignals = false;
+
   if (injectionScan.detected) {
+    hasNonSpfThreatSignals = true;
     ruleHits.push('Prompt-injection evasion syntax detected');
   }
-  if (spf === 'FAIL' || dmarc === 'FAIL') {
-    ruleHits.push(`Authentication failure (${spf === 'FAIL' ? 'SPF=FAIL' : ''}${spf === 'FAIL' && dmarc === 'FAIL' ? ', ' : ''}${dmarc === 'FAIL' ? 'DMARC=FAIL' : ''})`);
+  if (dmarc === 'FAIL') {
+    hasNonSpfThreatSignals = true;
+    ruleHits.push(`DMARC=FAIL (policy p=${dmarcPolicy})`);
+  }
+  if (spf === 'FAIL' || spf === 'PERMERROR' || spf === 'TEMPERROR') {
+    ruleHits.push(`SPF=${spf} (requires corroboration; not malicious in isolation)`);
   }
   if (replyToDomain && fromDomain && !isSameOrSubdomain(replyToDomain, fromDomain)) {
+    hasNonSpfThreatSignals = true;
     ruleHits.push(`Reply-To domain mismatch (${fromDomain} vs ${replyToDomain})`);
   }
   if (vipImpersonated) {
-    ruleHits.push(`External VIP impersonation candidate: ${vipImpersonated}`);
+    hasNonSpfThreatSignals = true;
+    ruleHits.push(`VIP impersonation / BEC candidate: ${vipImpersonated}`);
+  }
+  if (hasHighRiskAttachment(attachments)) {
+    hasNonSpfThreatSignals = true;
+    ruleHits.push(
+      `High-risk attachment detected: ${attachments.map((a) => a.filename).join(', ')}`
+    );
   }
 
   const brandRoot = extractBrandRoot(orgContext.companyDomain);
   for (const dom of domainSet) {
     if (brandRoot && dom.includes(brandRoot) && !isSameOrSubdomain(dom, orgContext.companyDomain)) {
+      hasNonSpfThreatSignals = true;
       ruleHits.push(`Lookalike / typosquatted domain referencing ${brandRoot}: ${dom}`);
     }
+  }
+
+  const credLureCheck =
+    /\b(password\s+expir|verify\s+session|keep\s+same\s+password|mailbox\s+suspension|re-?validate.*credentials|sso|microsoft\s*365|office\s*365|okta\s+verify|vpn\s+token|account\s+suspended|urgent\s+login)\b/i.test(
+      combinedLower
+    );
+  const openRedirectCheck = rawUrls.some((u) =>
+    /[?&](redirect|url|next|target|return)=https?%3A|[?&](redirect|url|next|target|return)=https?:\/\//i.test(
+      u
+    )
+  );
+  const rawIpUrlCheck = rawUrls.some((u) => /^https?:\/\/\d{1,3}(\.\d{1,3}){3}/i.test(u));
+  if (credLureCheck || becLureCheck || openRedirectCheck || rawIpUrlCheck) {
+    hasNonSpfThreatSignals = true;
   }
 
   return {
     subject,
     fromAddress: fromHeader || 'Not specified',
+    toAddress: toHeader || 'Not specified',
+    ccAddress: ccHeader || 'Not specified',
     replyToAddress: replyToHeader || 'Not specified',
     returnPath: returnPathHeader || 'Not specified',
+    dateHeader: dateHeader || 'Not specified',
+    messageId: messageId || 'Not specified',
+    receivedChain: receivedLines.slice(0, 12),
     spf,
     dkim,
     dmarc,
+    dmarcPolicy,
+    spfAligned,
+    dkimAligned,
+    dkimSigningDomain,
+    dkimHeaderPresent,
+    dkimVerificationNote,
     originatingIp,
     rawUrls,
     rawDomains: Array.from(domainSet),
     rawIps: Array.from(ipSet),
+    rawIpv6s: Array.from(ipv6Set),
     rawHashes,
+    attachments,
+    bodySha256: effectiveBody ? sha256String(effectiveBody) : '',
     promptInjectionDetected: injectionScan.detected,
     promptInjectionReasons: injectionScan.reasons,
     vipImpersonated,
     thirdPartyEspDetected,
     ruleHits,
+    hasNonSpfThreatSignals,
   };
+}
+
+function deriveSeverityAndPriority(verdict: VerdictType): {
+  severity: ReportSeverity;
+  priority: IncidentPriority;
+} {
+  switch (verdict) {
+    case 'MALICIOUS':
+      return { severity: 'CRITICAL', priority: 'P1' };
+    case 'SUSPICIOUS_BEC':
+      return { severity: 'HIGH', priority: 'P2' };
+    case 'INCONCLUSIVE':
+      return { severity: 'MEDIUM', priority: 'P3' };
+    case 'SPAM':
+      return { severity: 'LOW', priority: 'P4' };
+    case 'BENIGN':
+    default:
+      return { severity: 'INFO', priority: 'P4' };
+  }
 }
 
 /**
  * Generates a complete, deterministic rule-based TriageReport locally (zero Gemini API calls).
- * Used when Gemini quota is exhausted (HTTP 429 / 5 RPM / 20 RPD / 200K TPM) or upstream AI is unavailable.
+ * Enforces strict SOC forensic invariants:
+ * - Never classifies as MALICIOUS solely due to SPF failure.
+ * - Never treats DMARC PASS alone as proof of legitimacy (checks for account compromise / BEC).
+ * - Never claims cryptographic DKIM verification from header strings alone.
  */
 export function buildRuleBasedFallbackReport(params: {
   headers: string;
   body: string;
   fileName?: string;
+  ocrText?: string;
+  decodedQrStrings?: string[];
   hasScreenshot?: boolean;
   orgContext: OrganizationContext;
   quotaExhausted: QuotaExhaustedReason;
@@ -507,8 +741,8 @@ export function buildRuleBasedFallbackReport(params: {
   retryAfterSeconds?: number;
   analysisMode?: AnalysisMode;
 }): TriageReport {
-  const { headers, body, fileName, hasScreenshot, orgContext } = params;
-  const pre = runLocalPreExtraction(headers, body, orgContext);
+  const { headers, body, fileName, ocrText, decodedQrStrings, hasScreenshot, orgContext } = params;
+  const pre = runLocalPreExtraction(headers, body, orgContext, { ocrText, decodedQrStrings });
 
   const fromEmail = extractEmailAddress(pre.fromAddress);
   const replyToEmail = extractEmailAddress(pre.replyToAddress);
@@ -518,41 +752,77 @@ export function buildRuleBasedFallbackReport(params: {
   const replyToDomain = extractDomainFromEmail(replyToEmail);
   const returnPathDomain = extractDomainFromEmail(returnPathEmail);
 
-  const combinedText = `${pre.subject}\n${body}`.toLowerCase();
+  const combinedText = `${pre.subject}\n${body}\n${ocrText ?? ''}\n${(decodedQrStrings ?? []).join('\n')}`.toLowerCase();
   const brandRoot = extractBrandRoot(orgContext.companyDomain);
 
-  // Rule scoring
   let maliciousScore = 0;
   let becScore = 0;
   let spamScore = 0;
+  let corroboratingMaliciousSignals = 0;
 
   const anomalies: string[] = [];
   const rationale: string[] = [];
+  const evidenceReferences: string[] = [];
+  const investigationGaps: string[] = [];
   const iocs: ExtractedIoC[] = [];
+  const mitreTechniques: MitreAttackRef[] = [];
+
+  // Record base evidence references deterministically
+  if (fromEmail) {
+    evidenceReferences.push(`Header From: ${fromEmail}`);
+  }
+  if (pre.messageId !== 'Not specified') {
+    evidenceReferences.push(`Header Message-ID: ${pre.messageId}`);
+  }
+  evidenceReferences.push(
+    `Auth Results (header-reported): SPF=${pre.spf}, DKIM=${pre.dkim}, DMARC=${pre.dmarc} (p=${pre.dmarcPolicy}, SPF-aligned=${pre.spfAligned}, DKIM-aligned=${pre.dkimAligned})`
+  );
+  if (pre.receivedChain.length > 0) {
+    evidenceReferences.push(`Received Chain: ${pre.receivedChain.length} SMTP relay hop(s) parsed`);
+  }
+
+  // Always document passive analysis limitations transparently
+  investigationGaps.push(pre.dkimVerificationNote);
+  investigationGaps.push(
+    'No live HTTP requests or active URL detonation were performed (SSRF prevention); inspect unfamiliar URLs via an isolated sandbox.'
+  );
 
   // 1. Prompt injection evasion
   if (pre.promptInjectionDetected) {
     maliciousScore += 45;
+    corroboratingMaliciousSignals += 1;
     anomalies.push(
       `Active prompt-injection evasion indicator detected: ${pre.promptInjectionReasons.join('; ')}`
     );
+    evidenceReferences.push(`Prompt-injection finding: ${pre.promptInjectionReasons.join('; ')}`);
   }
 
-  // 2. Authentication checks
+  // 2. Authentication checks (SPF failure NEVER triggers MALICIOUS alone)
   if (pre.dmarc === 'FAIL') {
-    maliciousScore += 35;
-    anomalies.push(`DMARC failed for claimed sender domain (${fromDomain || 'unknown'}).`);
+    maliciousScore += 30;
+    corroboratingMaliciousSignals += 1;
+    anomalies.push(
+      `DMARC failed (policy p=${pre.dmarcPolicy}) for claimed sender domain (${fromDomain || 'unknown'}).`
+    );
   }
   if (pre.spf === 'FAIL') {
-    maliciousScore += 25;
-    anomalies.push(`SPF failed for envelope sender (${returnPathDomain || fromDomain || 'unknown'}).`);
+    maliciousScore += 15;
+    anomalies.push(
+      `SPF returned FAIL for envelope sender (${returnPathDomain || fromDomain || 'unknown'}). Note: SPF failure alone can result from benign mail forwarding and is not classified malicious without corroborating indicators.`
+    );
   } else if (pre.spf === 'SOFTFAIL') {
-    maliciousScore += 10;
+    maliciousScore += 8;
     anomalies.push('SPF returned SOFTFAIL.');
+  } else if (pre.spf === 'TEMPERROR' || pre.spf === 'PERMERROR') {
+    anomalies.push(`SPF returned ${pre.spf} (DNS lookup or record syntax error).`);
+    investigationGaps.push(
+      `SPF ${pre.spf} prevented definitive sender-IP authorization check; verify sender DNS SPF record manually.`
+    );
   }
   if (pre.dkim === 'FAIL') {
     maliciousScore += 20;
-    anomalies.push('DKIM cryptographic signature verification failed.');
+    corroboratingMaliciousSignals += 1;
+    anomalies.push('Authentication-Results reported DKIM=FAIL (signature or body hash mismatch).');
   }
 
   // 3. Header alignment & Third-Party ESP calibration
@@ -562,47 +832,86 @@ export function buildRuleBasedFallbackReport(params: {
 
   if (fromDomain) {
     const replyMismatch = Boolean(replyToDomain && !isSameOrSubdomain(replyToDomain, fromDomain));
-    const returnMismatch = Boolean(returnPathDomain && !isSameOrSubdomain(returnPathDomain, fromDomain));
+    const returnMismatch = Boolean(
+      returnPathDomain && !isSameOrSubdomain(returnPathDomain, fromDomain)
+    );
 
     if (replyMismatch) {
       alignmentStatus = 'MISMATCH';
       alignmentDetails = `From domain (${fromDomain}) does not match Reply-To domain (${replyToDomain}), indicating replies are redirected off-domain.`;
-      anomalies.push(`Reply-To redirection mismatch: From ${fromDomain} vs Reply-To ${replyToDomain}.`);
+      anomalies.push(
+        `Reply-To redirection mismatch: From ${fromDomain} vs Reply-To ${replyToDomain}.`
+      );
       maliciousScore += 20;
       becScore += 25;
-    } else if (returnMismatch && pre.thirdPartyEspDetected && (pre.dkim === 'PASS' || pre.dmarc === 'PASS')) {
+      corroboratingMaliciousSignals += 1;
+    } else if (
+      returnMismatch &&
+      pre.thirdPartyEspDetected &&
+      (pre.dkim === 'PASS' || pre.dmarc === 'PASS')
+    ) {
       alignmentStatus = 'THIRD_PARTY_RELAY';
-      alignmentDetails = `Return-Path routes through recognized third-party ESP (${pre.thirdPartyEspDetected}) while DKIM/DMARC validate ${fromDomain}.`;
+      alignmentDetails = `Return-Path routes through recognized third-party ESP (${pre.thirdPartyEspDetected}) while header-reported DKIM/DMARC pass for ${fromDomain}.`;
       thirdPartyMailerNote = `Recognized third-party email service provider (${pre.thirdPartyEspDetected}) detected in Return-Path with passing authentication; calibrated to avoid false-positive alerting.`;
     } else if (returnMismatch) {
       alignmentStatus = 'MISMATCH';
       alignmentDetails = `From domain (${fromDomain}) differs from Return-Path domain (${returnPathDomain}) without verified ESP alignment.`;
-      anomalies.push(`Envelope Return-Path mismatch: From ${fromDomain} vs Return-Path ${returnPathDomain}.`);
+      anomalies.push(
+        `Envelope Return-Path mismatch: From ${fromDomain} vs Return-Path ${returnPathDomain}.`
+      );
       maliciousScore += 15;
     } else {
       alignmentStatus = 'ALIGNED';
-      alignmentDetails = `From (${fromDomain}), Reply-To, and Return-Path headers are aligned.`;
+      alignmentDetails = `From (${fromDomain}), Reply-To, and Return-Path headers are aligned (SPF aligned: ${pre.spfAligned}, DKIM aligned: ${pre.dkimAligned}).`;
     }
   }
 
-  // 4. Credential harvesting / phishing lure & URL inspection
+  // 4. High-risk attachments (passive metadata + SHA-256 only)
+  if (pre.attachments.length > 0) {
+    for (const att of pre.attachments) {
+      evidenceReferences.push(
+        `Attachment: ${att.filename} (${att.contentType}, ${att.sizeBytes} bytes, SHA-256: ${att.sha256})`
+      );
+    }
+    if (hasHighRiskAttachment(pre.attachments)) {
+      maliciousScore += 40;
+      corroboratingMaliciousSignals += 1;
+      anomalies.push(
+        `High-risk attachment file type detected (${pre.attachments.map((a) => a.filename).join(', ')}); attachment was hashed passively and never executed.`
+      );
+      mitreTechniques.push({
+        techniqueId: 'T1566.001',
+        techniqueName: 'Spearphishing Attachment',
+        tactic: 'Initial Access',
+      });
+    }
+  }
+
+  // 5. Credential harvesting / phishing lure & URL inspection
   const credKeywords =
     /\b(password\s+expir|verify\s+session|keep\s+same\s+password|mailbox\s+suspension|re-?validate.*credentials|sso|microsoft\s*365|office\s*365|okta\s+verify|vpn\s+token|account\s+suspended|urgent\s+login)\b/i;
   const hasCredLure = credKeywords.test(combinedText);
   if (hasCredLure) {
-    maliciousScore += 20;
+    maliciousScore += 25;
+    corroboratingMaliciousSignals += 1;
     anomalies.push('Urgent credential-verification or password-expiry lure detected in email body.');
   }
 
-  const hasOpenRedirect = pre.rawUrls.some((u) => /[?&](redirect|url|next|target|return)=https?%3A|[?&](redirect|url|next|target|return)=https?:\/\//i.test(u));
+  const hasOpenRedirect = pre.rawUrls.some((u) =>
+    /[?&](redirect|url|next|target|return)=https?%3A|[?&](redirect|url|next|target|return)=https?:\/\//i.test(
+      u
+    )
+  );
   if (hasOpenRedirect) {
     maliciousScore += 25;
+    corroboratingMaliciousSignals += 1;
     anomalies.push('Chained open-redirect parameter detected inside embedded URL.');
   }
 
   const hasRawIpUrl = pre.rawUrls.some((u) => /^https?:\/\/\d{1,3}(\.\d{1,3}){3}/i.test(u));
   if (hasRawIpUrl) {
     maliciousScore += 30;
+    corroboratingMaliciousSignals += 1;
     anomalies.push('Direct raw-IP hyperlink detected in email body.');
   }
 
@@ -618,44 +927,74 @@ export function buildRuleBasedFallbackReport(params: {
     if (isLookalike) {
       lookalikeDomains.push(dom);
       maliciousScore += 40;
-      anomalies.push(`Brand lookalike / typosquatted domain detected: ${dom} (imitates ${orgContext.companyDomain}).`);
+      corroboratingMaliciousSignals += 1;
+      anomalies.push(
+        `Brand lookalike / typosquatted domain detected: ${dom} (imitates ${orgContext.companyDomain}).`
+      );
+      evidenceReferences.push(`Lookalike domain: ${dom}`);
     } else if (isSuspiciousTld && !isEsp) {
       maliciousScore += 15;
+      corroboratingMaliciousSignals += 1;
       anomalies.push(`High-risk TLD domain observed: ${dom}.`);
     }
   }
 
-  // 5. BEC / Executive Impersonation rules
+  // 6. BEC / Executive Impersonation & Account-Compromise Check (even under DMARC PASS!)
   const becLureKeywords =
     /\b(gift\s*card|apple\s+gift|visa\s+gift|wire\s+transfer|bank\s+details|routing\s+number|direct\s+deposit|payroll\s+change|w-?2\s+form|quick\s+(confidential\s+)?favor|can'?t\s+take\s+phone\s+calls|reply\s+by\s+email\s+only|scratch\s+off|redemption\s+code|keep\s+this\s+confidential|reimbursement\s+voucher)\b/i;
   const hasBecLure = becLureKeywords.test(combinedText);
 
   if (pre.vipImpersonated) {
     becScore += 45;
+    corroboratingMaliciousSignals += 1;
     anomalies.push(
-      `Possible VIP executive impersonation: "${pre.vipImpersonated}" referenced from external/unaligned sender (${fromEmail || 'unknown'}).`
+      `Possible VIP executive impersonation or compromised account: "${pre.vipImpersonated}" referenced (From: ${fromEmail || 'unknown'}).`
     );
   }
   if (hasBecLure) {
-    becScore += 40;
-    anomalies.push('Business Email Compromise (BEC) financial/secrecy lure detected (gift cards, wire/payroll request, or out-of-band secrecy).');
+    becScore += 45;
+    corroboratingMaliciousSignals += 1;
+    anomalies.push(
+      'Business Email Compromise (BEC) financial/secrecy lure detected (gift cards, wire/payroll request, or out-of-band secrecy).'
+    );
   }
   if (FREE_WEBMAIL_DOMAINS.has(fromDomain) && (pre.vipImpersonated || hasBecLure)) {
     becScore += 20;
-    anomalies.push(`Free webmail provider (${fromDomain}) used for an executive or finance-targeted request.`);
+    anomalies.push(
+      `Free webmail provider (${fromDomain}) used for an executive or finance-targeted request.`
+    );
   }
 
-  // 6. Spam indicators
-  if (/\b(unsubscribe|limited\s+time\s+offer|act\s+now|free\s+trial|promotional|click\s+here\s+to\s+claim)\b/i.test(combinedText) && maliciousScore < 20 && becScore < 20) {
+  // Explicit Account Compromise / Authenticated BEC safeguard when DMARC PASS is present
+  const dmarcPassedWithSuspiciousContent =
+    pre.dmarc === 'PASS' && (hasBecLure || hasCredLure || Boolean(pre.vipImpersonated));
+  if (dmarcPassedWithSuspiciousContent) {
+    anomalies.push(
+      'DMARC PASS does NOT guarantee legitimacy: suspicious BEC/phishing cues detected from an authenticated domain — investigate potential compromised account or abused legitimate mailbox.'
+    );
+    investigationGaps.push(
+      'Review identity/sign-in logs (Entra ID / Okta) and mailbox forwarding rules for the authenticated sender to rule out account takeover.'
+    );
+  }
+
+  // 7. Spam indicators
+  if (
+    /\b(unsubscribe|limited\s+time\s+offer|act\s+now|free\s+trial|promotional|click\s+here\s+to\s+claim)\b/i.test(
+      combinedText
+    ) &&
+    maliciousScore < 20 &&
+    becScore < 20
+  ) {
     spamScore += 35;
   }
 
-  // 7. Build defanged IoC list
+  // 8. Build defanged IoC list
   for (const url of pre.rawUrls) {
     const isIpUrl = /^https?:\/\/\d{1,3}(\.\d{1,3}){3}/i.test(url);
     const hasRedir = /[?&](redirect|url|next|target)=/i.test(url);
     const urlIsLookalike = lookalikeDomains.some((d) => url.toLowerCase().includes(d));
-    const severity = isIpUrl || urlIsLookalike || hasRedir ? 'HIGH' : maliciousScore >= 40 ? 'MEDIUM' : 'INFO';
+    const severity =
+      isIpUrl || urlIsLookalike || hasRedir ? 'HIGH' : maliciousScore >= 40 ? 'MEDIUM' : 'INFO';
     const reason = isIpUrl
       ? 'Direct IP-hosted link bypassing standard domain reputation checks.'
       : urlIsLookalike
@@ -704,14 +1043,14 @@ export function buildRuleBasedFallbackReport(params: {
     });
   }
 
-  for (const ip of pre.rawIps) {
+  for (const ip of [...pre.rawIps, ...pre.rawIpv6s]) {
     iocs.push({
       type: 'IP',
       value: defangIoCValue(ip, 'IP'),
       riskReason: defangNarrativeText(
         maliciousScore >= 40
-          ? 'Originating or embedded IPv4 address associated with suspicious delivery infrastructure.'
-          : 'Originating relay IPv4 address extracted from SMTP headers.'
+          ? 'Originating or embedded IP address associated with suspicious delivery infrastructure.'
+          : 'Originating relay IP address extracted from SMTP headers.'
       ),
       severity: maliciousScore >= 40 ? 'HIGH' : 'INFO',
     });
@@ -721,40 +1060,86 @@ export function buildRuleBasedFallbackReport(params: {
     iocs.push({
       type: 'FILE_HASH',
       value: hash,
-      riskReason: 'Hexadecimal file hash extracted from email content.',
-      severity: 'MEDIUM',
+      riskReason: 'SHA-256/MD5 file hash extracted passively from attachment metadata or content.',
+      severity: hasHighRiskAttachment(pre.attachments) ? 'HIGH' : 'MEDIUM',
     });
   }
 
-  // 8. Final Verdict & MITRE ATT&CK Classification
+  // 9. Final Verdict & MITRE ATT&CK Classification (enforcing forensic invariants!)
   let verdict: VerdictType = 'BENIGN';
   let confidenceScore = 76;
-  let mitreAttack = {
+  let confidenceLimitations =
+    'Deterministic local rule evaluation only; live threat-intelligence grounding and dynamic sandbox detonation were not executed.';
+  let mitreAttack: MitreAttackRef = {
     techniqueId: 'N/A',
     techniqueName: 'No Malicious Technique Identified',
     tactic: 'None',
   };
   let recommendedAction = 'Close as Benign — No Containment Required';
 
-  if (maliciousScore >= 45 && maliciousScore >= becScore) {
+  const dkimAndDmarcPassWithNoThreats =
+    pre.dkim === 'PASS' &&
+    pre.dmarc === 'PASS' &&
+    corroboratingMaliciousSignals === 0 &&
+    becScore === 0;
+
+  const spfFailureOnly =
+    (pre.spf === 'FAIL' ||
+      pre.spf === 'SOFTFAIL' ||
+      pre.spf === 'TEMPERROR' ||
+      pre.spf === 'PERMERROR') &&
+    !dkimAndDmarcPassWithNoThreats &&
+    corroboratingMaliciousSignals === 0 &&
+    becScore === 0;
+
+  if (spfFailureOnly) {
+    // FORENSIC INVARIANT: Never classify as MALICIOUS solely due to SPF failure
+    verdict = 'INCONCLUSIVE';
+    confidenceScore = 52;
+    confidenceLimitations =
+      'SPF failure/error observed with zero corroborating malicious content, URL, attachment, or BEC indicators. Forwarding or mailing-list relays commonly break SPF without malicious intent.';
+    mitreAttack = {
+      techniqueId: 'N/A',
+      techniqueName: 'Unconfirmed Authentication Anomaly',
+      tactic: 'None',
+    };
+    recommendedAction =
+      'Hold for Tier-2 Verification — Confirm Forwarding Path & Sender Legitimacy Before Blocking';
+    investigationGaps.push(
+      'Check email gateway hop history and contact sender out-of-band to determine whether SPF failure was caused by legitimate forwarding.'
+    );
+  } else if (maliciousScore >= 45 && maliciousScore >= becScore && corroboratingMaliciousSignals > 0) {
     verdict = 'MALICIOUS';
     confidenceScore = Math.min(95, 65 + Math.round(maliciousScore * 0.3));
-    mitreAttack = {
-      techniqueId: pre.rawUrls.length > 0 ? 'T1566.002' : 'T1566',
-      techniqueName:
-        pre.rawUrls.length > 0 ? 'Spearphishing Link' : 'Phishing',
-      tactic: 'Initial Access',
-    };
+    mitreAttack = hasHighRiskAttachment(pre.attachments)
+      ? {
+          techniqueId: 'T1566.001',
+          techniqueName: 'Spearphishing Attachment',
+          tactic: 'Initial Access',
+        }
+      : {
+          techniqueId: pre.rawUrls.length > 0 ? 'T1566.002' : 'T1566',
+          techniqueName: pre.rawUrls.length > 0 ? 'Spearphishing Link' : 'Phishing',
+          tactic: 'Initial Access',
+        };
     recommendedAction = 'Purge Tenant-Wide, Block Domains/IPs & Reset Compromised Sessions';
   } else if (becScore >= 45) {
     verdict = 'SUSPICIOUS_BEC';
     confidenceScore = Math.min(92, 62 + Math.round(becScore * 0.3));
-    mitreAttack = {
-      techniqueId: 'T1656',
-      techniqueName: 'Impersonation (Business Email Compromise)',
-      tactic: 'Defense Evasion / Initial Access',
-    };
-    recommendedAction = 'Quarantine Message, Warn Target User & Verify Out-of-Band with Executive';
+    mitreAttack = dmarcPassedWithSuspiciousContent
+      ? {
+          techniqueId: 'T1534',
+          techniqueName: 'Internal Spearphishing / Compromised Account BEC',
+          tactic: 'Lateral Movement',
+        }
+      : {
+          techniqueId: 'T1656',
+          techniqueName: 'Impersonation (Business Email Compromise)',
+          tactic: 'Defense Evasion / Initial Access',
+        };
+    recommendedAction = dmarcPassedWithSuspiciousContent
+      ? 'Verify Out-of-Band, Hold Payments & Audit Sender Mailbox for Account Takeover'
+      : 'Quarantine Message, Warn Target User & Verify Out-of-Band with Executive';
   } else if (maliciousScore >= 25 || becScore >= 25) {
     verdict = 'SUSPICIOUS_BEC';
     confidenceScore = 64;
@@ -773,23 +1158,45 @@ export function buildRuleBasedFallbackReport(params: {
       tactic: 'None',
     };
     recommendedAction = 'Move to Junk & Update Anti-Spam Sender Rules';
+  } else if (!fromDomain && !body.trim()) {
+    verdict = 'INCONCLUSIVE';
+    confidenceScore = 40;
+    confidenceLimitations = 'Insufficient email headers and body content to reach a high-confidence verdict.';
+    recommendedAction = 'Request Full .eml Headers & Message Body From Reporting User';
   } else {
     verdict = 'BENIGN';
-    confidenceScore =
-      pre.dkim === 'PASS' && pre.dmarc === 'PASS' ? 84 : 68;
-    recommendedAction =
-      'Close Ticket as Legitimate Vendor/Business Communication';
+    confidenceScore = pre.dkim === 'PASS' && pre.dmarc === 'PASS' ? 78 : 66;
+    confidenceLimitations =
+      pre.dmarc === 'PASS'
+        ? 'DMARC PASS confirms domain authorization only and does NOT guarantee account integrity; verify any unexpected financial or credential requests out-of-band.'
+        : 'No malicious indicators found locally, though incomplete authentication headers limit certainty.';
+    recommendedAction = 'Close Ticket as Legitimate Vendor/Business Communication';
   }
 
-  // 9. Executive Rationale (2-3 crisp bullets)
+  if (mitreAttack.techniqueId !== 'N/A' && !mitreTechniques.some((m) => m.techniqueId === mitreAttack.techniqueId)) {
+    mitreTechniques.unshift(mitreAttack);
+  }
+  if (pre.rawUrls.length > 0 && verdict === 'MALICIOUS' && !mitreTechniques.some((m) => m.techniqueId === 'T1566.002')) {
+    mitreTechniques.push({
+      techniqueId: 'T1566.002',
+      techniqueName: 'Spearphishing Link',
+      tactic: 'Initial Access',
+    });
+  }
+
+  const { severity, priority } = deriveSeverityAndPriority(verdict);
+
+  // 10. Executive Rationale (2-3 crisp bullets)
   if (verdict === 'MALICIOUS') {
     rationale.push(
       `Local forensic rules flagged high-confidence phishing indicators including ${
         lookalikeDomains.length > 0
           ? `lookalike domain impersonation (${lookalikeDomains[0]})`
-          : pre.dmarc === 'FAIL' || pre.spf === 'FAIL'
-            ? 'SMTP authentication failures (SPF/DMARC)'
-            : 'suspicious credential-harvesting links'
+          : hasHighRiskAttachment(pre.attachments)
+            ? `high-risk attachment (${pre.attachments[0]?.filename})`
+            : pre.dmarc === 'FAIL'
+              ? `DMARC authentication failure (p=${pre.dmarcPolicy})`
+              : 'suspicious credential-harvesting links'
       }.`
     );
     if (hasOpenRedirect || hasRawIpUrl || hasCredLure) {
@@ -804,23 +1211,34 @@ export function buildRuleBasedFallbackReport(params: {
     }
   } else if (verdict === 'SUSPICIOUS_BEC') {
     rationale.push(
-      pre.vipImpersonated
-        ? `External or unaligned message impersonates protected VIP ${pre.vipImpersonated} targeting the ${orgContext.targetDepartment} department.`
-        : `Header alignment anomalies and social-engineering cues targeting ${orgContext.targetDepartment} indicate suspected BEC activity.`
+      dmarcPassedWithSuspiciousContent
+        ? `Despite header-reported DMARC=PASS for ${fromDomain || 'the sender'}, message exhibits executive/financial BEC cues targeting ${orgContext.targetDepartment} — potential compromised account.`
+        : pre.vipImpersonated
+          ? `External or unaligned message impersonates protected VIP ${pre.vipImpersonated} targeting the ${orgContext.targetDepartment} department.`
+          : `Header alignment anomalies and social-engineering cues targeting ${orgContext.targetDepartment} indicate suspected BEC activity.`
     );
     if (hasBecLure) {
       rationale.push(
-        'Body contains classic BEC urgency/secrecy lures (gift cards, confidential favor, or out-of-band financial action) despite passing free-webmail SPF/DKIM.'
+        'Body contains classic BEC urgency/secrecy lures (gift cards, confidential favor, wire transfer, or out-of-band financial action).'
       );
     }
+  } else if (verdict === 'INCONCLUSIVE') {
+    rationale.push(
+      spfFailureOnly
+        ? `Header-reported SPF=${pre.spf} was observed without corroborating malicious URLs, lookalike domains, attachments, or BEC lures; per SOC policy, SPF failure alone is not classified as MALICIOUS.`
+        : 'Supplied email evidence is incomplete and requires additional headers, body content, or telemetry before closing.'
+    );
+    rationale.push(
+      'Review the Received hop chain for legitimate forwarding/mailing-list relays and corroborate sender intent before taking containment action.'
+    );
   } else if (verdict === 'BENIGN') {
     rationale.push(
       thirdPartyMailerNote
-        ? `Authentication checks (DKIM=${pre.dkim}, DMARC=${pre.dmarc}) passed for ${fromDomain || 'the sender'}, and Return-Path routing through ${pre.thirdPartyEspDetected} matches standard third-party ESP behavior.`
-        : `No malicious URLs, typosquatted domains, or executive impersonation lures were detected by deterministic local rules (SPF=${pre.spf}, DKIM=${pre.dkim}, DMARC=${pre.dmarc}).`
+        ? `Header-reported authentication checks (DKIM=${pre.dkim}, DMARC=${pre.dmarc}) passed for ${fromDomain || 'the sender'}, and Return-Path routing through ${pre.thirdPartyEspDetected} matches standard third-party ESP behavior.`
+        : `No malicious URLs, typosquatted domains, high-risk attachments, or executive impersonation lures were detected by deterministic local rules (SPF=${pre.spf}, DKIM=${pre.dkim}, DMARC=${pre.dmarc}).`
     );
     rationale.push(
-      'Because Gemini AI quota is currently unavailable, confirm vendor legitimacy manually if any unexpected payment or login action is requested.'
+      'Note: Passing DMARC/SPF alone does not rule out compromised vendor accounts; confirm any unexpected payment or login request out-of-band.'
     );
   } else {
     rationale.push(
@@ -832,18 +1250,27 @@ export function buildRuleBasedFallbackReport(params: {
     rationale.push(
       'Note: Attached screenshot requires visual AI inspection once Gemini quota resets (local rule engine analyzed headers and text only).'
     );
+    investigationGaps.push(
+      'Visual screenshot inspection and embedded QR analysis were deferred while in Local Fallback Mode.'
+    );
   }
 
-  // 10. SIEM Hunt Queries (RAW non-defanged values)
-  const siemQueries = buildLocalSiemQueries({
+  // 11. SIEM Hunt Queries (RAW non-defanged, query-injection-escaped values + similar-campaign hunts)
+  const siemQueries = buildDeterministicSiemQueries({
     fromEmail,
     replyToEmail,
+    returnPathEmail,
+    subject: pre.subject,
+    messageId: pre.messageId,
     originatingIp: pre.originatingIp,
+    ipv4s: pre.rawIps,
+    ipv6s: pre.rawIpv6s,
     domains: pre.rawDomains,
     urls: pre.rawUrls,
+    sha256Hashes: pre.rawHashes,
   });
 
-  // 11. Tailored Remediation & Eradication Playbook (how to resolve & remove the threat)
+  // 12. Tailored Remediation Playbook (text only — deterministic PowerShell templates attached server-side)
   const primaryBlockDomains =
     lookalikeDomains.length > 0
       ? lookalikeDomains
@@ -863,9 +1290,9 @@ export function buildRuleBasedFallbackReport(params: {
 
     remediationPlaybook.push({
       phase: 'ERADICATE',
-      title: 'Block Malicious Domains, URLs & Originating Relay IP',
+      title: 'Block Malicious Domains, IPs & Attachment Hashes',
       action: defangNarrativeText(
-        `Add ${primaryBlockDomains.length > 0 ? primaryBlockDomains.join(', ') : 'the malicious sender domain'}${pre.originatingIp ? ` and relay IP ${pre.originatingIp}` : ''} to your Email Gateway Tenant Block List, Web Proxy/DNS sinkhole, and EDR network indicators.`
+        `Add ${primaryBlockDomains.length > 0 ? primaryBlockDomains.join(', ') : 'the malicious sender domain'}${pre.originatingIp ? `, relay IP ${pre.originatingIp}` : ''}${pre.attachments.length > 0 ? `, and attachment SHA-256 hash(es)` : ''} to your Email Gateway Tenant Block List and Defender/EDR indicators after -WhatIf validation.`
       ),
       owner: 'SOC Tier-2 / Network Sec',
     });
@@ -904,9 +1331,13 @@ export function buildRuleBasedFallbackReport(params: {
 
     remediationPlaybook.push({
       phase: 'ERADICATE',
-      title: 'Verify Out-of-Band & Block Impersonation Reply-To Address',
+      title: dmarcPassedWithSuspiciousContent
+        ? 'Investigate Potential Sender Account Takeover & Verify Out-of-Band'
+        : 'Verify Out-of-Band & Block Impersonation Reply-To Address',
       action: defangNarrativeText(
-        `Confirm via known internal phone/Slack with ${pre.vipImpersonated || 'the named executive'} that they never sent this request. Block both the free-webmail sender and any off-domain Reply-To address in the Secure Email Gateway.`
+        dmarcPassedWithSuspiciousContent
+          ? `Confirm via known internal phone/Slack with ${pre.vipImpersonated || 'the sender'} whether they authored this message. Audit their Entra ID/Okta sign-ins and mailbox rules for compromise.`
+          : `Confirm via known internal phone/Slack with ${pre.vipImpersonated || 'the named executive'} that they never sent this request. Block both the free-webmail sender and any off-domain Reply-To address in the Secure Email Gateway.`
       ),
       owner: 'SOC Tier-2',
     });
@@ -925,6 +1356,23 @@ export function buildRuleBasedFallbackReport(params: {
       title: 'Enable Executive Display-Name Impersonation Protection Rules',
       action: defangNarrativeText(
         `Add protected VIPs (${orgContext.vipExecutives.slice(0, 3).map((v) => v.name).join(', ') || 'C-suite executives'}) to Microsoft Defender Anti-Phishing User Impersonation Protection and deploy an external-sender warning banner for emails matching executive names.`
+      ),
+      owner: 'Messaging Security',
+    });
+  } else if (verdict === 'INCONCLUSIVE') {
+    remediationPlaybook.push({
+      phase: 'CONTAIN',
+      title: 'Hold Message Pending Tier-2 Header & Sender Verification',
+      action: defangNarrativeText(
+        `Keep the message under review without automated deletion. Inspect the full Received hop chain and verify out-of-band whether ${fromEmail || 'the sender'} legitimately transmitted this email via a forwarding service.`
+      ),
+      owner: 'SOC Tier-2',
+    });
+    remediationPlaybook.push({
+      phase: 'HARDEN',
+      title: 'Document Forwarding / SPF Alignment Exception if Legitimate',
+      action: defangNarrativeText(
+        `If confirmed benign, verify whether ARC sealing or mailing-list forwarding caused SPF=${pre.spf} and tune gateway authentication rules accordingly.`
       ),
       owner: 'Messaging Security',
     });
@@ -950,7 +1398,7 @@ export function buildRuleBasedFallbackReport(params: {
       phase: 'CONTAIN',
       title: 'Close Ticket as Benign — No Purge Required',
       action: defangNarrativeText(
-        `Message passed authentication checks${pre.thirdPartyEspDetected ? ` (authorized third-party ESP: ${pre.thirdPartyEspDetected})` : ''} with no malicious indicators. Release from quarantine if held and notify the reporting employee.`
+        `Message showed no malicious indicators${pre.thirdPartyEspDetected ? ` (authorized third-party ESP: ${pre.thirdPartyEspDetected})` : ''}. Release from quarantine if held and notify the reporting employee.`
       ),
       owner: 'SOC Tier-1',
     });
@@ -964,22 +1412,27 @@ export function buildRuleBasedFallbackReport(params: {
     });
   }
 
-  // 12. Employee Response Draft
+  // 13. Employee Response Draft
   const employeeDraft =
     verdict === 'MALICIOUS'
       ? {
           subject: `Security Alert: Confirmed Phishing Attempt — ${pre.subject || fileName || 'Reported Email'}`,
-          body: `Hi there,\n\nThank you for reporting this email to the Security Operations Center. Our analysis confirmed it is a malicious phishing attempt designed to harvest credentials.\n\nWe have quarantined this message and initiated tenant-wide containment. Please delete the email if it is still in your inbox and do not click any links. If you entered your password or approved an MFA prompt, please notify IT Security immediately so we can reset your credentials and revoke active sessions.\n\nBest regards,\nSecurity Operations Center`,
+          body: `Hi there,\n\nThank you for reporting this email to the Security Operations Center. Our analysis confirmed it is a malicious phishing attempt designed to harvest credentials or deliver malicious content.\n\nWe have quarantined this message and initiated tenant-wide containment. Please delete the email if it is still in your inbox and do not click any links or open attachments. If you entered your password or approved an MFA prompt, please notify IT Security immediately so we can reset your credentials and revoke active sessions.\n\nBest regards,\nSecurity Operations Center`,
         }
       : verdict === 'SUSPICIOUS_BEC'
         ? {
-            subject: `Security Alert: Suspected Executive Impersonation (BEC) — ${pre.subject || 'Reported Email'}`,
-            body: `Hi there,\n\nThank you for flagging this message. Our triage indicates this is a likely Business Email Compromise (BEC) impersonation attempt.\n\nPlease do not reply to the sender, purchase gift cards, or process any payment or account changes. Always verify unusual executive or financial requests through a known internal phone number or official corporate directory.\n\nBest regards,\nSecurity Operations Center`,
+            subject: `Security Alert: Suspected Business Email Compromise (BEC) — ${pre.subject || 'Reported Email'}`,
+            body: `Hi there,\n\nThank you for flagging this message. Our triage indicates this is a suspected Business Email Compromise (BEC) attempt.\n\nPlease do not reply to the sender, purchase gift cards, or process any payment or account changes. Always verify unusual executive or financial requests through a known internal phone number or official corporate directory.\n\nBest regards,\nSecurity Operations Center`,
           }
-        : {
-            subject: `Update on Your Reported Email — ${pre.subject || 'Security Review Complete'}`,
-            body: `Hi there,\n\nThank you for being proactive and reporting this message to the Security Operations Center. Our deterministic header and link review did not identify malicious phishing indicators or domain spoofing.\n\nIf you were expecting this communication, it appears safe to handle normally. As always, verify any unexpected billing or login requests directly through your bookmarked vendor portal.\n\nBest regards,\nSecurity Operations Center`,
-          };
+        : verdict === 'INCONCLUSIVE'
+          ? {
+              subject: `Security Review In Progress — ${pre.subject || 'Reported Email'}`,
+              body: `Hi there,\n\nThank you for reporting this message. Our initial review found an authentication anomaly (such as an SPF routing mismatch) without clear malicious content, so our team is performing additional verification.\n\nPlease hold off on replying, clicking links, or taking financial action until we confirm the sender's legitimacy.\n\nBest regards,\nSecurity Operations Center`,
+            }
+          : {
+              subject: `Update on Your Reported Email — ${pre.subject || 'Security Review Complete'}`,
+              body: `Hi there,\n\nThank you for being proactive and reporting this message to the Security Operations Center. Our deterministic header and content review did not identify malicious phishing indicators or domain spoofing.\n\nIf you were expecting this communication, it appears safe to handle normally. As always, verify any unexpected billing or login requests directly through your bookmarked vendor portal.\n\nBest regards,\nSecurity Operations Center`,
+            };
 
   return {
     id:
@@ -991,8 +1444,12 @@ export function buildRuleBasedFallbackReport(params: {
       pre.subject || fileName || 'Reported Email Investigation (Local Rule-Based Triage)'
     ),
     verdict,
+    severity,
+    priority,
     confidenceScore,
+    confidenceLimitations: defangNarrativeText(confidenceLimitations),
     mitreAttack,
+    mitreTechniques,
     recommendedAction: defangNarrativeText(recommendedAction),
     promptInjectionDetected: pre.promptInjectionDetected,
     promptInjectionDetails: pre.promptInjectionDetected
@@ -1001,6 +1458,8 @@ export function buildRuleBasedFallbackReport(params: {
         )
       : '',
     executiveRationale: rationale.slice(0, 3).map((r) => defangNarrativeText(r)),
+    evidenceReferences: evidenceReferences.map((e) => defangNarrativeText(e)),
+    investigationGaps: Array.from(new Set(investigationGaps)).map((g) => defangNarrativeText(g)),
     groundingSummary:
       'Live Google Search Grounding was skipped while operating in Local Rule-Based Fallback Mode. Verify unfamiliar sender domains against official corporate records when AI quota resumes.',
     groundingSources: [],
@@ -1008,9 +1467,19 @@ export function buildRuleBasedFallbackReport(params: {
       spf: pre.spf,
       dkim: pre.dkim,
       dmarc: pre.dmarc,
+      dmarcPolicy: pre.dmarcPolicy,
+      spfAligned: pre.spfAligned,
+      dkimAligned: pre.dkimAligned,
+      dkimVerificationNote: defangNarrativeText(pre.dkimVerificationNote),
       fromAddress: defangNarrativeText(pre.fromAddress),
+      toAddress: defangNarrativeText(pre.toAddress),
+      ccAddress: defangNarrativeText(pre.ccAddress),
       replyToAddress: defangNarrativeText(pre.replyToAddress),
       returnPath: defangNarrativeText(pre.returnPath),
+      dateHeader: pre.dateHeader,
+      messageId: defangNarrativeText(pre.messageId),
+      receivedChain: pre.receivedChain.map((hop) => defangNarrativeText(hop)),
+      attachments: pre.attachments,
       alignmentStatus,
       alignmentDetails: defangNarrativeText(alignmentDetails),
       originatingIp: pre.originatingIp

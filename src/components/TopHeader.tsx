@@ -25,6 +25,7 @@ import type {
 
 interface TopHeaderProps {
   currentUser: AuthUser;
+  isDemoMode?: boolean;
   orgDrawerOpen: boolean;
   onToggleOrgDrawer: () => void;
   adminDrawerOpen: boolean;
@@ -44,6 +45,7 @@ const VERDICT_TEXT_CLASS: Record<VerdictType, string> = {
   SUSPICIOUS_BEC: 'text-amber-400',
   SPAM: 'text-blue-400',
   BENIGN: 'text-emerald-400',
+  INCONCLUSIVE: 'text-purple-400',
 };
 
 const VERDICT_LABEL: Record<VerdictType, string> = {
@@ -51,6 +53,7 @@ const VERDICT_LABEL: Record<VerdictType, string> = {
   SUSPICIOUS_BEC: 'Suspicious BEC',
   SPAM: 'Spam',
   BENIGN: 'Benign',
+  INCONCLUSIVE: 'Inconclusive',
 };
 
 const ROLE_BADGE_CLASS: Record<UserRole, string> = {
@@ -61,6 +64,7 @@ const ROLE_BADGE_CLASS: Record<UserRole, string> = {
 
 export function TopHeader({
   currentUser,
+  isDemoMode = false,
   orgDrawerOpen,
   onToggleOrgDrawer,
   adminDrawerOpen,
@@ -342,8 +346,8 @@ export function TopHeader({
               className="inline-flex h-10 items-center gap-2 rounded-full border border-[#1F2937] bg-[#111827] px-3.5 text-xs font-semibold text-slate-200 transition-colors hover:border-cyan-500/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#06B6D4] whitespace-nowrap shrink-0 cursor-pointer"
             >
               <UserCheck className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
-              <span className={`font-mono text-[11px] font-bold ${ROLE_BADGE_CLASS[currentUser.role]}`}>
-                {roleMeta.shortLabel}
+              <span className={`font-mono text-[11px] font-bold ${isDemoMode ? 'text-cyan-300' : ROLE_BADGE_CLASS[currentUser.role]}`}>
+                {isDemoMode ? 'Demo · Read-Only' : roleMeta.shortLabel}
               </span>
               <ChevronDown
                 className={`h-3.5 w-3.5 text-slate-400 transition-transform duration-150 ${
@@ -398,7 +402,7 @@ export function TopHeader({
                     className="inline-flex h-9 w-full items-center justify-center gap-2 rounded-full border border-red-500/35 bg-red-500/10 px-3 text-xs font-semibold text-red-300 transition-colors hover:bg-red-500/20 cursor-pointer"
                   >
                     <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Sign Out</span>
+                    <span>{isDemoMode ? 'Exit Demo & Sign In' : 'Sign Out'}</span>
                   </button>
                 </div>
               </div>
