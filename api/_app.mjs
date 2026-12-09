@@ -3246,7 +3246,10 @@ function parseRawServiceAccountObject(rawInput) {
     );
   }
   let candidate = rawInput.replace(/^\uFEFF/, "").trim();
-  if (candidate.length >= 2 && candidate.startsWith("'") && candidate.endsWith("'")) {
+  if (candidate.length >= 2 && (candidate.startsWith("'") && candidate.endsWith("'") || candidate.startsWith("`") && candidate.endsWith("`"))) {
+    candidate = candidate.slice(1, -1).trim();
+  }
+  if (candidate.length >= 4 && candidate.startsWith('"{') && candidate.endsWith('}"')) {
     candidate = candidate.slice(1, -1).trim();
   }
   const attempts = [
@@ -3260,6 +3263,13 @@ function parseRawServiceAccountObject(rawInput) {
     () => {
       const escaped = escapeRawNewlinesInJsonStrings(candidate);
       return JSON.parse(escaped);
+    },
+    () => {
+      if (candidate.startsWith('{\\"') && candidate.endsWith("}")) {
+        const unescaped = candidate.replace(/\\"/g, '"');
+        return JSON.parse(escapeRawNewlinesInJsonStrings(unescaped));
+      }
+      throw new Error("Not backslash-escaped JSON");
     },
     () => {
       let b64Source = candidate;

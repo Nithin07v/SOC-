@@ -143,12 +143,17 @@ function parseRawServiceAccountObject(rawInput: unknown): Record<string, unknown
   // Trim whitespace and optional UTF-8 BOM
   let candidate = rawInput.replace(/^\uFEFF/, '').trim();
 
-  // Unwrap accidental outer single quotes around a JSON object or base64 payload
+  // Unwrap accidental outer single quotes or backticks around a JSON object or base64 payload
   if (
     candidate.length >= 2 &&
-    candidate.startsWith("'") &&
-    candidate.endsWith("'")
+    ((candidate.startsWith("'") && candidate.endsWith("'")) ||
+      (candidate.startsWith('`') && candidate.endsWith('`')))
   ) {
+    candidate = candidate.slice(1, -1).trim();
+  }
+
+  // Unwrap accidental outer double quotes around raw unescaped JSON (e.g. "{"type":"service_account",...}")
+  if (candidate.length >= 4 && candidate.startsWith('"{') && candidate.endsWith('}"')) {
     candidate = candidate.slice(1, -1).trim();
   }
 
@@ -164,6 +169,14 @@ function parseRawServiceAccountObject(rawInput: unknown): Record<string, unknown
     () => {
       const escaped = escapeRawNewlinesInJsonStrings(candidate);
       return JSON.parse(escaped) as unknown;
+    },
+    () => {
+      // Handle backslash-escaped JSON object copied without outer quotes (e.g. {\"type\":\"service_account\"...})
+      if (candidate.startsWith('{\\"') && candidate.endsWith('}')) {
+        const unescaped = candidate.replace(/\\"/g, '"');
+        return JSON.parse(escapeRawNewlinesInJsonStrings(unescaped)) as unknown;
+      }
+      throw new Error('Not backslash-escaped JSON');
     },
     () => {
       // Base64-encoded service account JSON support (standard & URL-safe, optional outer quotes)
