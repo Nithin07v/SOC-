@@ -9,8 +9,10 @@ declare global {
 
 export interface PostgresEnvInput {
   DATABASE_URL?: string;
+  DATABASE_PREFER_URL?: string;
   DATABASE_SSL?: string;
   DATABASE_SSL_REJECT_UNAUTHORIZED?: string;
+  DATABASE_SSL_CA?: string;
   SQL_HOST?: string;
   SQL_PORT?: string;
   SQL_USER?: string;
@@ -19,19 +21,43 @@ export interface PostgresEnvInput {
   VERCEL?: string;
 }
 
+function isCloudSqlSocketHost(host: string | undefined): boolean {
+  if (!host) return false;
+  const normalized = host.trim().toLowerCase();
+  return normalized.startsWith('/cloudsql/') || normalized.startsWith('/app/cloudsql/');
+}
+
 function isLocalHostname(host: string): boolean {
   const normalized = host.trim().toLowerCase();
   return (
     normalized === 'localhost' ||
     normalized === '127.0.0.1' ||
     normalized === '::1' ||
-    normalized.startsWith('/cloudsql/')
+    isCloudSqlSocketHost(normalized)
   );
 }
 
 /**
- * Builds PostgreSQL connection pool configuration supporting both standard DATABASE_URL
- * (Vercel / Neon / Supabase / localhost) and Google AI Studio Cloud SQL SQL_* variables.
+ * Builds PostgreSQL connection pool configuration supporting both Google AI Studio Cloud SQL
+ * (SQL_* variables via Cloud SQL Auth Proxy Unix socket) and standard DATABASE_URL
+ * (Vercel / Neon / Supabase / Render / localhost).
+ *
+ * Precedence:
+ * - When running inside a Cloud SQL Auth Proxy runtime (SQL_HOST starts with `/app/cloudsql/`
+ *   or `/cloudsql/` with SQL_USER + SQL_DB_NAME) outside Vercel, uses the provisioned Cloud SQL
+ *   socket unless `DATABASE_PREFER_URL=true` is explicitly set.
+ * - Otherwise (Vercel, localhost, external hosting), uses `DATABASE_URL` if set, falling back
+ *   to `SQL_*` TCP parameters.
+ *
+ * TLS handling for DATABASE_URL follows standard PostgreSQL libpq semantics:
+ * - `sslmode=verify-full` / `verify-ca`, `DATABASE_SSL_REJECT_UNAUTHORIZED=true`, or `DATABASE_SSL_CA`
+ *   enforce strict CA certificate verification (`rejectUnauthorized: true`).
+ * - `sslmode=require` / `prefer` / `no-verify` or remote managed Postgres URLs without `verify-*`
+ *   encrypt the connection with `rejectUnauthorized: false` so providers using private/self-signed
+ *   CA chains (e.g. Supabase poolers, Heroku, Render, Aiven, Cloud SQL) connect without failing
+ *   `Error: self-signed certificate in certificate chain`.
+ * - Strips `sslmode` from the normalized `connectionString` so `pg@8.x` (`pg-connection-string`)
+ *   does not overwrite the explicit `ssl` object with `ssl: {}` (`rejectUnauthorized: true`).
  */
 export function buildPostgresPoolConfig(env: PostgresEnvInput = process.env): PoolConfig {
   const isServerless = Boolean(env.VERCEL);
@@ -41,9 +67,27 @@ export function buildPostgresPoolConfig(env: PostgresEnvInput = process.env): Po
     connectionTimeoutMillis: 15_000,
   };
 
-  const rawDatabaseUrl = typeof env.DATABASE_URL === 'string' ? env.DATABASE_URL.trim() : '';
-  if (rawDatabaseUrl) {
+  const sslCa =
+    typeof env.DATABASE_SSL_CA === 'string' && env.DATABASE_SSL_CA.trim().length > 0
+      ? env.DATABASE_SSL_CA.replace(/\\n/g, '\n').trim()
+      : undefined;
+
+  const hasProvisionedCloudSqlSocket =
+    !isServerless &&
+    env.DATABASE_PREFER_URL !== 'true' &&
+    isCloudSqlSocketHost(env.SQL_HOST) &&
+    Boolean(env.SQL_USER?.trim()) &&
+    Boolean(env.SQL_DB_NAME?.trim());
+
+  const rawDatabaseUrl =
+    typeof env.DATABASE_URL === 'string'
+      ? env.DATABASE_URL.trim().replace(/^["']|["']$/g, '').trim()
+      : '';
+
+  if (rawDatabaseUrl && !hasProvisionedCloudSqlSocket) {
+    let normalizedConnectionString = rawDatabaseUrl;
     let sslOption: PoolConfig['ssl'] = false;
+
     try {
       const parsed = new URL(rawDatabaseUrl);
       const sslMode = (parsed.searchParams.get('sslmode') ?? '').toLowerCase();
@@ -53,23 +97,44 @@ export function buildPostgresPoolConfig(env: PostgresEnvInput = process.env): Po
         sslMode === 'require' ||
         sslMode === 'verify-ca' ||
         sslMode === 'verify-full' ||
-        sslMode === 'prefer';
+        sslMode === 'prefer' ||
+        sslMode === 'no-verify';
 
       if (!explicitSslOff && (explicitSslOn || !isLocalHostname(parsed.hostname))) {
-        sslOption =
-          env.DATABASE_SSL_REJECT_UNAUTHORIZED === 'false' || sslMode === 'no-verify'
-            ? { rejectUnauthorized: false }
-            : { rejectUnauthorized: true };
+        const strictVerifyRequested =
+          sslMode === 'verify-full' ||
+          sslMode === 'verify-ca' ||
+          env.DATABASE_SSL_REJECT_UNAUTHORIZED === 'true' ||
+          Boolean(sslCa);
+        const explicitlyDisabledVerify =
+          env.DATABASE_SSL_REJECT_UNAUTHORIZED === 'false' || sslMode === 'no-verify';
+
+        if (strictVerifyRequested && !explicitlyDisabledVerify) {
+          sslOption = sslCa ? { rejectUnauthorized: true, ca: sslCa } : { rejectUnauthorized: true };
+        } else {
+          sslOption = { rejectUnauthorized: false };
+        }
+      }
+
+      // Strip sslmode / uselibpqcompat so pg-connection-string does not clobber `ssl` with `{}`
+      if (parsed.searchParams.has('sslmode') || parsed.searchParams.has('uselibpqcompat')) {
+        parsed.searchParams.delete('sslmode');
+        parsed.searchParams.delete('uselibpqcompat');
+        normalizedConnectionString = parsed.toString();
       }
     } catch {
-      // Fall back to standard TLS if URL parsing fails on custom connection strings
       if (env.DATABASE_SSL !== 'false') {
-        sslOption = { rejectUnauthorized: env.DATABASE_SSL_REJECT_UNAUTHORIZED !== 'false' };
+        sslOption =
+          env.DATABASE_SSL_REJECT_UNAUTHORIZED === 'true' || Boolean(sslCa)
+            ? sslCa
+              ? { rejectUnauthorized: true, ca: sslCa }
+              : { rejectUnauthorized: true }
+            : { rejectUnauthorized: false };
       }
     }
 
     return {
-      connectionString: rawDatabaseUrl,
+      connectionString: normalizedConnectionString,
       ssl: sslOption,
       ...basePoolLimits,
     };
@@ -83,7 +148,11 @@ export function buildPostgresPoolConfig(env: PostgresEnvInput = process.env): Po
     database: env.SQL_DB_NAME,
     ssl:
       env.DATABASE_SSL === 'true'
-        ? { rejectUnauthorized: env.DATABASE_SSL_REJECT_UNAUTHORIZED !== 'false' }
+        ? env.DATABASE_SSL_REJECT_UNAUTHORIZED === 'true' || Boolean(sslCa)
+          ? sslCa
+            ? { rejectUnauthorized: true, ca: sslCa }
+            : { rejectUnauthorized: true }
+          : { rejectUnauthorized: false }
         : false,
     ...basePoolLimits,
   };

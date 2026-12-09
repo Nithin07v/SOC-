@@ -1409,13 +1409,23 @@ describe('SOC Copilot Security, PostgreSQL Persistence & PowerShell Injection Re
     const oversizedJson = (await oversizedRes.json()) as { code?: string; error?: string };
     assert.equal(oversizedJson.code, 'PAYLOAD_TOO_LARGE');
 
-    // 4. DATABASE_URL pool configuration (remote Vercel TLS, localhost non-TLS, and Cloud SQL fallback)
+    // 4. DATABASE_URL pool configuration (remote Vercel TLS, strict verify-full, localhost non-TLS, and Cloud SQL fallback)
     const remoteVercelPool = buildPostgresPoolConfig({
       DATABASE_URL: 'postgresql://user:pass@ep-cool-db.us-east-2.aws.neon.tech/socdb?sslmode=require',
       VERCEL: '1',
     });
     assert.equal(remoteVercelPool.max, 5);
-    assert.deepEqual(remoteVercelPool.ssl, { rejectUnauthorized: true });
+    assert.deepEqual(remoteVercelPool.ssl, { rejectUnauthorized: false });
+    assert.ok(
+      !String(remoteVercelPool.connectionString ?? '').includes('sslmode='),
+      'sslmode query parameter must be stripped so pg does not overwrite pool ssl options'
+    );
+
+    const strictVerifyPool = buildPostgresPoolConfig({
+      DATABASE_URL: 'postgresql://user:pass@ep-cool-db.us-east-2.aws.neon.tech/socdb?sslmode=verify-full',
+      VERCEL: '1',
+    });
+    assert.deepEqual(strictVerifyPool.ssl, { rejectUnauthorized: true });
 
     const localPool = buildPostgresPoolConfig({
       DATABASE_URL: 'postgresql://postgres:postgres@localhost:5432/socdb',
@@ -1431,6 +1441,28 @@ describe('SOC Copilot Security, PostgreSQL Persistence & PowerShell Injection Re
     });
     assert.equal(cloudSqlPool.host, '127.0.0.1');
     assert.equal(cloudSqlPool.database, 'soc_copilot');
+
+    const cloudSqlSocketOverUrl = buildPostgresPoolConfig({
+      DATABASE_URL: 'postgresql://postgres:badpass@db.example.supabase.co:5432/postgres',
+      SQL_HOST: '/app/cloudsql/basic-park-0q7xb:asia-south1:ai-studio-test',
+      SQL_USER: 'ai_studio_app_user',
+      SQL_PASSWORD: 'secret',
+      SQL_DB_NAME: 'cloud_sql_development_database',
+    });
+    assert.equal(cloudSqlSocketOverUrl.host, '/app/cloudsql/basic-park-0q7xb:asia-south1:ai-studio-test');
+    assert.equal(cloudSqlSocketOverUrl.connectionString, undefined);
+    assert.equal(cloudSqlSocketOverUrl.ssl, false);
+
+    const preferUrlOverride = buildPostgresPoolConfig({
+      DATABASE_URL: 'postgresql://postgres:goodpass@db.example.supabase.co:5432/postgres',
+      DATABASE_PREFER_URL: 'true',
+      SQL_HOST: '/app/cloudsql/basic-park-0q7xb:asia-south1:ai-studio-test',
+      SQL_USER: 'ai_studio_app_user',
+      SQL_PASSWORD: 'secret',
+      SQL_DB_NAME: 'cloud_sql_development_database',
+    });
+    assert.ok(preferUrlOverride.connectionString?.includes('db.example.supabase.co'));
+    assert.deepEqual(preferUrlOverride.ssl, { rejectUnauthorized: false });
 
     // 5. URL-safe Base64 and quoted Base64 FIREBASE_SERVICE_ACCOUNT_JSON parsing
     const { privateKey } = crypto.generateKeyPairSync('rsa', {
