@@ -170,17 +170,26 @@ export function AuthPage({
     });
 
     const rawText = await response.text();
-    let data: { user?: AuthUser; error?: string; code?: string } = {};
+    let data: { user?: AuthUser; error?: string; code?: string; diagnosticCode?: string } = {};
     if (rawText) {
       try {
-        data = JSON.parse(rawText) as { user?: AuthUser; error?: string; code?: string };
+        data = JSON.parse(rawText) as {
+          user?: AuthUser;
+          error?: string;
+          code?: string;
+          diagnosticCode?: string;
+        };
       } catch {
         data = {};
       }
     }
 
     if (!response.ok || !data.user) {
-      if (data.code === 'CONFIG_ERROR') {
+      if (
+        data.code === 'CONFIG_ERROR' ||
+        data.code === 'FIREBASE_CREDENTIAL_ERROR' ||
+        data.diagnosticCode === 'FIREBASE_CREDENTIAL_ERROR'
+      ) {
         setConfigError(
           data.error || 'Server Firebase Admin SDK configuration error.'
         );
@@ -190,9 +199,10 @@ export function AuthPage({
         setAuthStatus((prev) => ({ ...prev, needsAdminBootstrap: false }));
         setMode('login');
       }
-      const fallbackMessage =
-        data.error ||
-        `Failed to synchronize RBAC profile with server (HTTP ${response.status}). Check server deployment logs and database configuration.`;
+      const codeSuffix = data.code && response.status >= 500 ? ` [${data.code}]` : '';
+      const fallbackMessage = data.error
+        ? `${data.error}${codeSuffix}`
+        : `Failed to synchronize RBAC profile with server (HTTP ${response.status}). Check server deployment logs and database configuration.`;
       throw new Error(fallbackMessage);
     }
 

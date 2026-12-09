@@ -7,9 +7,6 @@ var __export = (target, all) => {
 // server.ts
 import "dotenv/config";
 import crypto4 from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 import express from "express";
 import { GoogleGenAI, Type } from "@google/genai";
 
@@ -2821,6 +2818,35 @@ function isLocalHostname(host) {
   const normalized = host.trim().toLowerCase();
   return normalized === "localhost" || normalized === "127.0.0.1" || normalized === "::1" || isCloudSqlSocketHost(normalized);
 }
+function isSupabasePoolerHostname(host) {
+  if (!host) return false;
+  const normalized = host.trim().toLowerCase();
+  return normalized === "pooler.supabase.com" || normalized.endsWith(".pooler.supabase.com");
+}
+var CONFLICTING_SSL_QUERY_PARAMS = [
+  "sslmode",
+  "uselibpqcompat",
+  "ssl",
+  "sslcert",
+  "sslkey",
+  "sslrootcert"
+];
+function stripSslQueryParamsFallback(rawUrl) {
+  const qIndex = rawUrl.lastIndexOf("?");
+  if (qIndex === -1) return rawUrl;
+  const hashIndex = rawUrl.indexOf("#", qIndex);
+  const base = rawUrl.slice(0, qIndex);
+  const query = hashIndex === -1 ? rawUrl.slice(qIndex + 1) : rawUrl.slice(qIndex + 1, hashIndex);
+  const hash = hashIndex === -1 ? "" : rawUrl.slice(hashIndex);
+  const stripSet = new Set(CONFLICTING_SSL_QUERY_PARAMS);
+  const kept = query.split("&").filter((segment) => {
+    if (!segment) return false;
+    const eqIndex = segment.indexOf("=");
+    const rawKey = eqIndex === -1 ? segment : segment.slice(0, eqIndex);
+    return !stripSet.has(rawKey.trim().toLowerCase());
+  });
+  return kept.length > 0 ? `${base}?${kept.join("&")}${hash}` : `${base}${hash}`;
+}
 function buildPostgresPoolConfig(env = process.env) {
   const isServerless = Boolean(env.VERCEL);
   const basePoolLimits = {
@@ -2837,25 +2863,41 @@ function buildPostgresPoolConfig(env = process.env) {
     try {
       const parsed = new URL(rawDatabaseUrl);
       const sslMode = (parsed.searchParams.get("sslmode") ?? "").toLowerCase();
-      const explicitSslOff = env.DATABASE_SSL === "false" || sslMode === "disable";
-      const explicitSslOn = env.DATABASE_SSL === "true" || sslMode === "require" || sslMode === "verify-ca" || sslMode === "verify-full" || sslMode === "prefer" || sslMode === "no-verify";
-      if (!explicitSslOff && (explicitSslOn || !isLocalHostname(parsed.hostname))) {
-        const strictVerifyRequested = sslMode === "verify-full" || sslMode === "verify-ca" || env.DATABASE_SSL_REJECT_UNAUTHORIZED === "true" || Boolean(sslCa);
+      const sslParam = (parsed.searchParams.get("ssl") ?? "").toLowerCase();
+      const isSupabasePooler = isSupabasePoolerHostname(parsed.hostname);
+      const explicitSslOff = env.DATABASE_SSL === "false" || sslMode === "disable" || sslParam === "false" || sslParam === "0";
+      const explicitSslOn = env.DATABASE_SSL === "true" || sslParam === "true" || sslParam === "1" || sslMode === "require" || sslMode === "verify-ca" || sslMode === "verify-full" || sslMode === "prefer" || sslMode === "no-verify";
+      if (!explicitSslOff && (explicitSslOn || isSupabasePooler || !isLocalHostname(parsed.hostname))) {
         const explicitlyDisabledVerify = env.DATABASE_SSL_REJECT_UNAUTHORIZED === "false" || sslMode === "no-verify";
+        const explicitStrictEnv = env.DATABASE_SSL_REJECT_UNAUTHORIZED === "true" || Boolean(sslCa);
+        const strictVerifyRequested = isSupabasePooler ? explicitStrictEnv : sslMode === "verify-full" || sslMode === "verify-ca" || explicitStrictEnv;
         if (strictVerifyRequested && !explicitlyDisabledVerify) {
           sslOption = sslCa ? { rejectUnauthorized: true, ca: sslCa } : { rejectUnauthorized: true };
         } else {
           sslOption = { rejectUnauthorized: false };
         }
       }
-      if (parsed.searchParams.has("sslmode") || parsed.searchParams.has("uselibpqcompat")) {
-        parsed.searchParams.delete("sslmode");
-        parsed.searchParams.delete("uselibpqcompat");
+      const paramsToDelete = ["sslmode", "uselibpqcompat", "ssl"];
+      if (env.DATABASE_SSL_REJECT_UNAUTHORIZED === "false" || isSupabasePooler || typeof sslOption === "object" && sslOption !== null && sslOption.rejectUnauthorized === false) {
+        paramsToDelete.push("sslcert", "sslkey", "sslrootcert");
+      }
+      let mutated = false;
+      for (const key of paramsToDelete) {
+        if (parsed.searchParams.has(key)) {
+          parsed.searchParams.delete(key);
+          mutated = true;
+        }
+      }
+      if (mutated) {
         normalizedConnectionString = parsed.toString();
       }
     } catch {
+      const isSupabasePooler = /pooler\.supabase\.com/i.test(rawDatabaseUrl);
+      const explicitlyDisabledVerify = env.DATABASE_SSL_REJECT_UNAUTHORIZED === "false";
+      const explicitStrictEnv = env.DATABASE_SSL_REJECT_UNAUTHORIZED === "true" || Boolean(sslCa);
+      normalizedConnectionString = stripSslQueryParamsFallback(rawDatabaseUrl);
       if (env.DATABASE_SSL !== "false") {
-        sslOption = env.DATABASE_SSL_REJECT_UNAUTHORIZED === "true" || Boolean(sslCa) ? sslCa ? { rejectUnauthorized: true, ca: sslCa } : { rejectUnauthorized: true } : { rejectUnauthorized: false };
+        sslOption = explicitStrictEnv && !explicitlyDisabledVerify && (!isSupabasePooler || explicitStrictEnv) ? sslCa ? { rejectUnauthorized: true, ca: sslCa } : { rejectUnauthorized: true } : { rejectUnauthorized: false };
       }
     }
     return {
@@ -2890,7 +2932,167 @@ var getDb = () => {
   }
   return global._drizzleDb;
 };
-var db = getDb();
+var db = new Proxy(
+  {},
+  {
+    get(_target, prop, receiver) {
+      const instance = getDb();
+      const value = Reflect.get(instance, prop, receiver);
+      return typeof value === "function" ? value.bind(instance) : value;
+    }
+  }
+);
+
+// src/db/init.ts
+import { Pool as Pool2 } from "pg";
+var SCHEMA_DDL_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS "organizations" (
+    "id" text PRIMARY KEY NOT NULL,
+    "name" text NOT NULL,
+    "company_domain" text NOT NULL,
+    "target_department" text NOT NULL,
+    "vip_executives" jsonb NOT NULL,
+    "bootstrap_locked" boolean DEFAULT false NOT NULL,
+    "bootstrap_claimed_by_uid" text,
+    "bootstrap_claimed_at" timestamp with time zone,
+    "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+    "updated_at" timestamp with time zone DEFAULT now() NOT NULL
+  );`,
+  `CREATE TABLE IF NOT EXISTS "users" (
+    "uid" text PRIMARY KEY NOT NULL,
+    "org_id" text NOT NULL REFERENCES "organizations"("id") ON DELETE RESTRICT,
+    "full_name" text NOT NULL,
+    "email" text NOT NULL,
+    "email_verified" boolean DEFAULT false NOT NULL,
+    "role" text DEFAULT 'tier1_analyst' NOT NULL,
+    "status" text DEFAULT 'active' NOT NULL,
+    "revoked_after_sec" bigint DEFAULT 0 NOT NULL,
+    "is_env_managed" boolean DEFAULT false NOT NULL,
+    "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+    "last_login_at" timestamp with time zone
+  );`,
+  `CREATE INDEX IF NOT EXISTS "idx_users_org_id" ON "users" ("org_id");`,
+  `CREATE INDEX IF NOT EXISTS "idx_users_org_role" ON "users" ("org_id", "role");`,
+  `CREATE TABLE IF NOT EXISTS "revoked_tokens" (
+    "token_hash" text PRIMARY KEY NOT NULL,
+    "uid" text NOT NULL,
+    "expires_at_sec" bigint NOT NULL,
+    "revoked_at" timestamp with time zone DEFAULT now() NOT NULL
+  );`,
+  `CREATE INDEX IF NOT EXISTS "idx_revoked_tokens_expires" ON "revoked_tokens" ("expires_at_sec");`,
+  `CREATE TABLE IF NOT EXISTS "soc_cases" (
+    "id" text PRIMARY KEY NOT NULL,
+    "org_id" text NOT NULL REFERENCES "organizations"("id") ON DELETE RESTRICT,
+    "owner_uid" text NOT NULL REFERENCES "users"("uid") ON DELETE RESTRICT,
+    "owner_email" text NOT NULL,
+    "label" text NOT NULL,
+    "headers" text NOT NULL,
+    "body" text NOT NULL,
+    "file_name" text,
+    "case_status" text DEFAULT 'NEW' NOT NULL,
+    "assigned_to_uid" text,
+    "assigned_to_email" text,
+    "report" jsonb NOT NULL,
+    "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+    "updated_at" timestamp with time zone DEFAULT now() NOT NULL
+  );`,
+  `ALTER TABLE "soc_cases" ADD COLUMN IF NOT EXISTS "case_status" text DEFAULT 'NEW' NOT NULL;`,
+  `ALTER TABLE "soc_cases" ADD COLUMN IF NOT EXISTS "assigned_to_uid" text;`,
+  `ALTER TABLE "soc_cases" ADD COLUMN IF NOT EXISTS "assigned_to_email" text;`,
+  `CREATE INDEX IF NOT EXISTS "idx_soc_cases_org_created" ON "soc_cases" ("org_id", "created_at");`,
+  `CREATE INDEX IF NOT EXISTS "idx_soc_cases_org_owner" ON "soc_cases" ("org_id", "owner_uid");`,
+  `CREATE TABLE IF NOT EXISTS "analyst_notes" (
+    "id" text PRIMARY KEY NOT NULL,
+    "case_id" text NOT NULL REFERENCES "soc_cases"("id") ON DELETE CASCADE,
+    "org_id" text NOT NULL REFERENCES "organizations"("id") ON DELETE RESTRICT,
+    "author_uid" text NOT NULL REFERENCES "users"("uid") ON DELETE RESTRICT,
+    "author_email" text NOT NULL,
+    "author_role" text NOT NULL,
+    "content" text NOT NULL,
+    "created_at" timestamp with time zone DEFAULT now() NOT NULL
+  );`,
+  `CREATE INDEX IF NOT EXISTS "idx_analyst_notes_case_id" ON "analyst_notes" ("case_id");`,
+  `CREATE TABLE IF NOT EXISTS "audit_logs" (
+    "id" text PRIMARY KEY NOT NULL,
+    "org_id" text NOT NULL,
+    "timestamp" timestamp with time zone DEFAULT now() NOT NULL,
+    "actor_email" text NOT NULL,
+    "actor_role" text NOT NULL,
+    "action" text NOT NULL,
+    "target" text,
+    "outcome" text NOT NULL,
+    "details" text NOT NULL
+  );`,
+  `CREATE INDEX IF NOT EXISTS "idx_audit_logs_org_timestamp" ON "audit_logs" ("org_id", "timestamp");`,
+  `CREATE TABLE IF NOT EXISTS "quota_events" (
+    "id" text PRIMARY KEY NOT NULL,
+    "usage_date" text NOT NULL,
+    "tokens" integer NOT NULL,
+    "created_at" timestamp with time zone DEFAULT now() NOT NULL
+  );`,
+  `CREATE INDEX IF NOT EXISTS "idx_quota_events_created_at" ON "quota_events" ("created_at");`,
+  `CREATE INDEX IF NOT EXISTS "idx_quota_events_usage_date" ON "quota_events" ("usage_date");`,
+  `CREATE TABLE IF NOT EXISTS "quota_state" (
+    "key" text PRIMARY KEY NOT NULL,
+    "upstream_daily_exhausted_date" text,
+    "upstream_cooldown_until_ms" bigint DEFAULT 0 NOT NULL,
+    "updated_at" timestamp with time zone DEFAULT now() NOT NULL
+  );`
+];
+function isUndefinedSchemaError(error) {
+  let cursor = error;
+  for (let depth = 0; depth < 8 && cursor && typeof cursor === "object"; depth++) {
+    const rec = cursor;
+    if (rec.code === "42P01" || rec.code === "42703") {
+      return true;
+    }
+    if (typeof rec.message === "string" && /relation ".*" does not exist|column ".*" does not exist/i.test(rec.message)) {
+      return true;
+    }
+    cursor = rec.cause;
+  }
+  return false;
+}
+var inFlightSchemaInit = null;
+async function ensureSchemaReadyOnDemand() {
+  if (inFlightSchemaInit) {
+    return inFlightSchemaInit;
+  }
+  inFlightSchemaInit = (async () => {
+    const pool = createPool();
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      for (const statement of SCHEMA_DDL_STATEMENTS) {
+        await client.query(statement);
+      }
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => {
+      });
+      throw err;
+    } finally {
+      client.release();
+    }
+  })();
+  try {
+    await inFlightSchemaInit;
+  } finally {
+    inFlightSchemaInit = null;
+  }
+}
+if (false) {
+  const __filename = fileURLToPath(import.meta.url);
+  const isDirectRun = Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(__filename);
+  if (isDirectRun) {
+    null.then(() => initDatabaseSchema()).then(() => {
+      console.log("[SOC DB Init] PostgreSQL schema verified and ready.");
+    }).catch((err) => {
+      console.error("[SOC DB Init] Failed to initialize PostgreSQL schema:", err);
+      process.exit(1);
+    });
+  }
+}
 
 // src/types/auth.ts
 var ROLE_PERMISSIONS = {
@@ -2946,6 +3148,548 @@ var DEFAULT_ORGANIZATION_CONTEXT = {
   ]
 };
 
+// server/firebaseAdmin.ts
+import {
+  cert,
+  getApp,
+  getApps,
+  initializeApp
+} from "firebase-admin/app";
+import { getAuth } from "firebase-admin/auth";
+
+// firebase-applet-config.json
+var firebase_applet_config_default = {
+  projectId: "basic-park-0q7xb",
+  appId: "1:181242873558:web:d99266d391cd717f83eb77",
+  apiKey: "AIzaSyDiu7XftQZvZ06Bmpw7e94jY2u1HfvJhUY",
+  authDomain: "basic-park-0q7xb.firebaseapp.com",
+  firestoreDatabaseId: "ai-studio-socphishingbectr-9c527b53-6ae0-45ba-bd52-4ba8ef13f9d2",
+  storageBucket: "basic-park-0q7xb.firebasestorage.app",
+  messagingSenderId: "181242873558",
+  measurementId: "",
+  oAuthClientId: "181242873558-f8qfbn85irfugf8vc403135m5p0ujs16.apps.googleusercontent.com",
+  recaptchaSiteKey: ""
+};
+
+// server/firebaseAdmin.ts
+var TokenVerificationError = class extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = "TokenVerificationError";
+    this.code = code;
+  }
+};
+var SIMPLE_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+var DEFAULT_FIREBASE_PROJECT_ID = "basic-park-0q7xb";
+var VALID_GCP_PROJECT_ID_REGEX = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
+var PEM_KEY_REGEX = /^-----BEGIN (?:RSA )?PRIVATE KEY-----\n([A-Za-z0-9+/=\n]{64,})\n-----END (?:RSA )?PRIVATE KEY-----$/;
+var loggedStaleProjectIdWarning = false;
+var loggedStaleServiceAccountWarning = false;
+function isStaleNonJsonPlaceholder(value) {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  return trimmed.length > 0 && trimmed.length < 16 && !/[{}"'[\]:]/.test(trimmed);
+}
+function getAppletProjectId() {
+  const staticId = typeof firebase_applet_config_default?.projectId === "string" ? firebase_applet_config_default.projectId.trim() : "";
+  if (staticId && staticId !== "remixed-project-id" && VALID_GCP_PROJECT_ID_REGEX.test(staticId)) {
+    return staticId;
+  }
+  return DEFAULT_FIREBASE_PROJECT_ID;
+}
+function escapeRawNewlinesInJsonStrings(input) {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (inString) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+      } else if (ch === "\\") {
+        out += ch;
+        escaped = true;
+      } else if (ch === '"') {
+        out += ch;
+        inString = false;
+      } else if (ch === "\r") {
+        if (input[i + 1] === "\n") {
+          i += 1;
+        }
+        out += "\\n";
+      } else if (ch === "\n") {
+        out += "\\n";
+      } else {
+        out += ch;
+      }
+    } else {
+      if (ch === '"') {
+        inString = true;
+      }
+      out += ch;
+    }
+  }
+  return out;
+}
+function isPlainObject(val) {
+  return Boolean(val && typeof val === "object" && !Array.isArray(val));
+}
+function parseRawServiceAccountObject(rawInput) {
+  if (isPlainObject(rawInput)) {
+    return rawInput;
+  }
+  if (typeof rawInput !== "string") {
+    throw new TokenVerificationError(
+      "CONFIG_ERROR",
+      "FIREBASE_SERVICE_ACCOUNT_JSON is not valid JSON. Provide a valid Firebase service-account JSON object or unset FIREBASE_SERVICE_ACCOUNT_JSON in Google AI Studio."
+    );
+  }
+  let candidate = rawInput.replace(/^\uFEFF/, "").trim();
+  if (candidate.length >= 2 && candidate.startsWith("'") && candidate.endsWith("'")) {
+    candidate = candidate.slice(1, -1).trim();
+  }
+  const attempts = [
+    () => {
+      const first = JSON.parse(candidate);
+      if (typeof first === "string" && first.trim().startsWith("{")) {
+        return JSON.parse(first.trim());
+      }
+      return first;
+    },
+    () => {
+      const escaped = escapeRawNewlinesInJsonStrings(candidate);
+      return JSON.parse(escaped);
+    },
+    () => {
+      let b64Source = candidate;
+      if (b64Source.length >= 2 && b64Source.startsWith('"') && b64Source.endsWith('"')) {
+        b64Source = b64Source.slice(1, -1).trim();
+      }
+      const compact = b64Source.replace(/\s+/g, "");
+      if (compact.length < 64 || !/^[A-Za-z0-9+/=_-]+$/.test(compact)) {
+        throw new Error("Not base64");
+      }
+      const standardB64 = compact.replace(/-/g, "+").replace(/_/g, "/");
+      const decoded = Buffer.from(standardB64, "base64").toString("utf8").replace(/^\uFEFF/, "").trim();
+      if (!decoded.startsWith("{") && !decoded.startsWith('"')) {
+        throw new Error("Decoded base64 is not a JSON object");
+      }
+      try {
+        const parsed = JSON.parse(decoded);
+        if (typeof parsed === "string" && parsed.trim().startsWith("{")) {
+          return JSON.parse(parsed.trim());
+        }
+        return parsed;
+      } catch {
+        return JSON.parse(escapeRawNewlinesInJsonStrings(decoded));
+      }
+    }
+  ];
+  for (const attempt of attempts) {
+    try {
+      const parsed = attempt();
+      if (isPlainObject(parsed)) {
+        return parsed;
+      }
+    } catch {
+    }
+  }
+  throw new TokenVerificationError(
+    "CONFIG_ERROR",
+    "FIREBASE_SERVICE_ACCOUNT_JSON is not valid JSON. Provide a valid Firebase service-account JSON object (raw or Base64-encoded), or remove FIREBASE_SERVICE_ACCOUNT_JSON to use automatic project-ID token verification."
+  );
+}
+function normalizeAndValidatePrivateKey(rawKey) {
+  if (typeof rawKey !== "string" || rawKey.trim().length === 0) {
+    throw new TokenVerificationError(
+      "CONFIG_ERROR",
+      "FIREBASE_SERVICE_ACCOUNT_JSON is missing required field: private_key."
+    );
+  }
+  let normalized = rawKey.trim();
+  if (normalized.startsWith('"') && normalized.endsWith('"') || normalized.startsWith("'") && normalized.endsWith("'")) {
+    normalized = normalized.slice(1, -1).trim();
+  }
+  normalized = normalized.replace(/\\\\r\\\\n/g, "\n").replace(/\\\\n/g, "\n").replace(/\\r\\n/g, "\n").replace(/\\n/g, "\n").replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n").map((line) => line.trim()).filter((line) => line.length > 0).join("\n").trim();
+  if (!PEM_KEY_REGEX.test(normalized)) {
+    throw new TokenVerificationError(
+      "CONFIG_ERROR",
+      "FIREBASE_SERVICE_ACCOUNT_JSON contains an invalid private_key format. Ensure PEM BEGIN/END markers and \\n newline escapes are intact."
+    );
+  }
+  return `${normalized}
+`;
+}
+function resolveFirebaseAdminConfig(env = process.env, appletProjectIdOverride) {
+  const appletProjectId = appletProjectIdOverride !== void 0 ? appletProjectIdOverride.trim() : getAppletProjectId();
+  const envProjectId = typeof env.FIREBASE_PROJECT_ID === "string" ? env.FIREBASE_PROJECT_ID.trim() : "";
+  const isAiStudioRuntime = typeof env.APPLET_ID === "string" && env.APPLET_ID.trim().length > 0;
+  let effectiveProjectId = appletProjectId;
+  if (envProjectId) {
+    const envIsValidGcpProjectId = VALID_GCP_PROJECT_ID_REGEX.test(envProjectId);
+    if (appletProjectId && envProjectId !== appletProjectId) {
+      if (!envIsValidGcpProjectId && isAiStudioRuntime) {
+        if (!loggedStaleProjectIdWarning) {
+          loggedStaleProjectIdWarning = true;
+          console.warn(
+            `[Firebase Admin] Ignoring invalid non-GCP FIREBASE_PROJECT_ID placeholder in AI Studio runtime; using authoritative project "${appletProjectId}" from firebase-applet-config.json.`
+          );
+        }
+      } else {
+        throw new TokenVerificationError(
+          "CONFIG_ERROR",
+          `Firebase project ID mismatch: FIREBASE_PROJECT_ID ("${envProjectId}") does not match the configured Firebase project ID ("${appletProjectId}").`
+        );
+      }
+    } else if (!appletProjectId) {
+      if (!envIsValidGcpProjectId) {
+        throw new TokenVerificationError(
+          "CONFIG_ERROR",
+          `Invalid FIREBASE_PROJECT_ID ("${envProjectId}"). Provide a valid Google Cloud / Firebase project ID.`
+        );
+      }
+      effectiveProjectId = envProjectId;
+    }
+  }
+  if (!effectiveProjectId || !VALID_GCP_PROJECT_ID_REGEX.test(effectiveProjectId)) {
+    throw new TokenVerificationError(
+      "CONFIG_ERROR",
+      "Firebase projectId is not configured. Ensure firebase-applet-config.json contains a valid projectId or set FIREBASE_PROJECT_ID."
+    );
+  }
+  const rawServiceAccount = env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  const isUnset = rawServiceAccount === void 0 || rawServiceAccount === null || typeof rawServiceAccount === "string" && rawServiceAccount.trim() === "";
+  const isStaleAiStudioServiceAccountPlaceholder = isAiStudioRuntime && Boolean(appletProjectId) && isStaleNonJsonPlaceholder(rawServiceAccount);
+  if (isStaleAiStudioServiceAccountPlaceholder && !loggedStaleServiceAccountWarning) {
+    loggedStaleServiceAccountWarning = true;
+    console.warn(
+      `[Firebase Admin] Ignoring stale non-JSON FIREBASE_SERVICE_ACCOUNT_JSON placeholder in AI Studio runtime; using project-ID token verification for "${effectiveProjectId}".`
+    );
+  }
+  if (isUnset || isStaleAiStudioServiceAccountPlaceholder) {
+    return {
+      mode: "project_id_only",
+      projectId: effectiveProjectId,
+      serviceAccount: null,
+      upstreamCheckRevokedEnabled: false
+    };
+  }
+  const parsedObj = parseRawServiceAccountObject(rawServiceAccount);
+  if (("apiKey" in parsedObj || "authDomain" in parsedObj || "messagingSenderId" in parsedObj) && !("private_key" in parsedObj || "privateKey" in parsedObj)) {
+    throw new TokenVerificationError(
+      "CONFIG_ERROR",
+      "FIREBASE_SERVICE_ACCOUNT_JSON contains a Firebase Web SDK configuration instead of a Firebase Admin service account. Do not use web API config as a service account; either provide a service-account JSON or remove FIREBASE_SERVICE_ACCOUNT_JSON."
+    );
+  }
+  const saProjectIdRaw = parsedObj.project_id ?? parsedObj.projectId;
+  const saProjectId = typeof saProjectIdRaw === "string" ? saProjectIdRaw.trim() : "";
+  if (!saProjectId) {
+    throw new TokenVerificationError(
+      "CONFIG_ERROR",
+      "FIREBASE_SERVICE_ACCOUNT_JSON is missing required field: project_id."
+    );
+  }
+  const saClientEmailRaw = parsedObj.client_email ?? parsedObj.clientEmail;
+  const saClientEmail = typeof saClientEmailRaw === "string" ? saClientEmailRaw.trim() : "";
+  if (!saClientEmail || !SIMPLE_EMAIL_REGEX.test(saClientEmail)) {
+    throw new TokenVerificationError(
+      "CONFIG_ERROR",
+      "FIREBASE_SERVICE_ACCOUNT_JSON is missing a valid required field: client_email."
+    );
+  }
+  const normalizedPrivateKey = normalizeAndValidatePrivateKey(
+    parsedObj.private_key ?? parsedObj.privateKey
+  );
+  if (saProjectId !== effectiveProjectId) {
+    throw new TokenVerificationError(
+      "CONFIG_ERROR",
+      `Firebase project ID mismatch: service account project_id ("${saProjectId}") does not match the configured Firebase project ("${effectiveProjectId}").`
+    );
+  }
+  const isProd = env.NODE_ENV === "production";
+  const upstreamCheckRevokedEnabled = isProd ? true : env.FIREBASE_CHECK_REVOKED !== "false";
+  return {
+    mode: "service_account",
+    projectId: effectiveProjectId,
+    serviceAccount: {
+      projectId: saProjectId,
+      clientEmail: saClientEmail,
+      privateKey: normalizedPrivateKey
+    },
+    upstreamCheckRevokedEnabled
+  };
+}
+function getFirebaseProjectId() {
+  const appletId = getAppletProjectId();
+  if (appletId) return appletId;
+  return (process.env.FIREBASE_PROJECT_ID ?? "").trim();
+}
+function getFirebaseAdminConfigStatus(env = process.env) {
+  try {
+    const resolved = resolveFirebaseAdminConfig(env);
+    return {
+      ok: true,
+      mode: resolved.mode,
+      projectId: resolved.projectId,
+      upstreamCheckRevokedEnabled: resolved.upstreamCheckRevokedEnabled
+    };
+  } catch (err) {
+    const message = err instanceof TokenVerificationError ? err.message : "Firebase Admin SDK configuration is invalid.";
+    return {
+      ok: false,
+      mode: "invalid",
+      projectId: getFirebaseProjectId(),
+      upstreamCheckRevokedEnabled: false,
+      configError: message
+    };
+  }
+}
+var cachedAdminApp = null;
+var cachedConfig = null;
+function getFirebaseAdminApp(env = process.env) {
+  const config = resolveFirebaseAdminConfig(env);
+  if (cachedAdminApp && cachedConfig) {
+    return { app: cachedAdminApp, config: cachedConfig };
+  }
+  if (getApps().length > 0) {
+    cachedAdminApp = getApp();
+    cachedConfig = config;
+    return { app: cachedAdminApp, config: cachedConfig };
+  }
+  if (config.serviceAccount) {
+    try {
+      cachedAdminApp = initializeApp({
+        credential: cert(config.serviceAccount),
+        projectId: config.projectId
+      });
+      cachedConfig = config;
+      return { app: cachedAdminApp, config: cachedConfig };
+    } catch {
+      throw new TokenVerificationError(
+        "CONFIG_ERROR",
+        "Failed to initialize Firebase Admin SDK with FIREBASE_SERVICE_ACCOUNT_JSON. Verify the private_key and service-account credentials."
+      );
+    }
+  }
+  cachedAdminApp = initializeApp({ projectId: config.projectId });
+  cachedConfig = config;
+  return { app: cachedAdminApp, config: cachedConfig };
+}
+async function verifyFirebaseIdToken(idToken) {
+  if (!idToken || typeof idToken !== "string" || idToken.split(".").length !== 3) {
+    throw new TokenVerificationError("INVALID", "Malformed Firebase ID token.");
+  }
+  const { app: app2, config } = getFirebaseAdminApp();
+  const adminAuth = getAuth(app2);
+  let decoded;
+  try {
+    decoded = await adminAuth.verifyIdToken(idToken, config.upstreamCheckRevokedEnabled);
+  } catch (err) {
+    const firebaseErr = err;
+    const code = firebaseErr?.code ?? "";
+    const message = typeof firebaseErr?.message === "string" ? firebaseErr.message : "";
+    if (code === "auth/id-token-expired") {
+      throw new TokenVerificationError(
+        "EXPIRED",
+        "Firebase session token has expired. Please refresh your session or sign in again."
+      );
+    }
+    if (code === "auth/id-token-revoked" || code === "auth/user-disabled") {
+      throw new TokenVerificationError(
+        "REVOKED",
+        "Firebase session has been revoked or disabled. Please sign in again."
+      );
+    }
+    if (code === "app/invalid-credential" || code === "auth/invalid-credential" || code === "auth/insufficient-permission" || code === "auth/project-not-found" || /invalid_grant|DECODER routines|Could not load the default credentials|PERMISSION_DENIED/i.test(
+      message
+    )) {
+      console.error(
+        JSON.stringify({
+          level: "error",
+          component: "firebase-admin",
+          code: "FIREBASE_CREDENTIAL_ERROR",
+          firebaseCode: code || "unknown",
+          timestamp: (/* @__PURE__ */ new Date()).toISOString()
+        })
+      );
+      throw new TokenVerificationError(
+        "CONFIG_ERROR",
+        "Firebase Admin SDK credentials are invalid or lack permission to verify sessions. Check FIREBASE_SERVICE_ACCOUNT_JSON."
+      );
+    }
+    console.error(`[Firebase Admin] verifyIdToken rejected token (${code || "unknown"}).`);
+    throw new TokenVerificationError(
+      "INVALID",
+      "Invalid Firebase ID token. Authentication rejected."
+    );
+  }
+  const email = (decoded.email ?? "").trim().toLowerCase();
+  if (!decoded.uid || !email) {
+    throw new TokenVerificationError(
+      "INVALID",
+      "Firebase token is missing required uid or email claims."
+    );
+  }
+  return {
+    uid: decoded.uid,
+    email,
+    emailVerified: Boolean(decoded.email_verified),
+    name: typeof decoded.name === "string" ? decoded.name.trim() : void 0,
+    authTime: typeof decoded.auth_time === "number" ? decoded.auth_time : decoded.iat,
+    iat: decoded.iat,
+    exp: decoded.exp,
+    signInProvider: decoded.firebase?.sign_in_provider
+  };
+}
+
+// server/errorDiagnostics.ts
+var TLS_ERROR_CODES = /* @__PURE__ */ new Set([
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "UNABLE_TO_GET_ISSUER_CERT",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  "CERT_HAS_EXPIRED",
+  "CERT_NOT_YET_VALID",
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+  "ERR_SSL_WRONG_VERSION_NUMBER",
+  "ERR_TLS_HANDSHAKE_TIMEOUT"
+]);
+var DB_AUTH_PG_CODES = /* @__PURE__ */ new Set(["28P01", "28000", "3D000"]);
+var DB_SCHEMA_PG_CODES = /* @__PURE__ */ new Set(["42P01", "42703", "42501"]);
+var DB_CONN_PG_CODES = /* @__PURE__ */ new Set(["08000", "08001", "08003", "08004", "08006", "57P01", "57P03", "53300"]);
+var DB_CONN_NET_CODES = /* @__PURE__ */ new Set([
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "ETIMEDOUT",
+  "ECONNRESET",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "EPIPE"
+]);
+var FIREBASE_CREDENTIAL_CODES = /* @__PURE__ */ new Set([
+  "app/invalid-credential",
+  "auth/invalid-credential",
+  "auth/insufficient-permission",
+  "auth/project-not-found"
+]);
+function collectErrorChain(err, maxDepth = 8) {
+  const nodes = [];
+  const seen = /* @__PURE__ */ new Set();
+  let cursor = err;
+  for (let depth = 0; depth < maxDepth && cursor && typeof cursor === "object"; depth += 1) {
+    if (seen.has(cursor)) break;
+    seen.add(cursor);
+    const record = cursor;
+    const name = typeof record.name === "string" ? record.name : void 0;
+    const code = typeof record.code === "string" || typeof record.code === "number" ? String(record.code) : void 0;
+    const message = typeof record.message === "string" ? record.message : "";
+    const isTokenConfigError = cursor instanceof TokenVerificationError && cursor.code === "CONFIG_ERROR";
+    nodes.push({ name, code, message, isTokenConfigError });
+    if (Array.isArray(record.errors) && record.errors.length > 0 && !record.cause) {
+      cursor = record.errors[0];
+    } else {
+      cursor = record.cause ?? record.originalError;
+    }
+  }
+  return nodes;
+}
+function classifyServerError(err) {
+  const chain = collectErrorChain(err);
+  const firstNamed = chain.find((n) => n.name)?.name;
+  const pgCode = chain.find((n) => n.code && /^[0-9A-Z]{5}$/.test(n.code))?.code;
+  const errCode = chain.find((n) => n.code && !/^[0-9A-Z]{5}$/.test(n.code))?.code;
+  for (const node of chain) {
+    const code = node.code ?? "";
+    const msg = node.message;
+    if (node.isTokenConfigError || FIREBASE_CREDENTIAL_CODES.has(code) || /FIREBASE_SERVICE_ACCOUNT_JSON|Could not load the default credentials|invalid_grant|DECODER routines::unsupported/i.test(
+      msg
+    )) {
+      return {
+        code: "FIREBASE_CREDENTIAL_ERROR",
+        httpStatus: 500,
+        clientMessage: "Firebase Admin SDK credentials are invalid or misconfigured. Verify FIREBASE_SERVICE_ACCOUNT_JSON and FIREBASE_PROJECT_ID.",
+        pgCode,
+        errCode: code || errCode,
+        errName: node.name ?? firstNamed
+      };
+    }
+    if (TLS_ERROR_CODES.has(code) || code.startsWith("ERR_TLS_") || code.startsWith("ERR_SSL_") || /self[- ]signed certificate|unable to verify the first certificate|unable to get local issuer certificate|certificate has expired|does not support ssl|tls handshake|ssl\/tls/i.test(
+      msg
+    )) {
+      return {
+        code: "DB_TLS_ERROR",
+        httpStatus: 500,
+        clientMessage: "Database TLS/SSL handshake failed (certificate verification rejected). Verify DATABASE_URL sslmode and DATABASE_SSL_REJECT_UNAUTHORIZED settings.",
+        pgCode,
+        errCode: code || errCode,
+        errName: node.name ?? firstNamed
+      };
+    }
+    if (DB_AUTH_PG_CODES.has(code) || /password authentication failed|tenant or user not found|sasl|no pg_hba\.conf entry|role .* does not exist|database .* does not exist/i.test(
+      msg
+    )) {
+      return {
+        code: "DB_AUTH_FAILED",
+        httpStatus: 500,
+        clientMessage: "Database authentication failed. Verify DATABASE_URL credentials and Supabase pooler username/password.",
+        pgCode: DB_AUTH_PG_CODES.has(code) ? code : pgCode,
+        errCode,
+        errName: node.name ?? firstNamed
+      };
+    }
+    if (DB_SCHEMA_PG_CODES.has(code) || /relation ".*" does not exist|column ".*" does not exist|permission denied for (?:schema|table|relation)/i.test(
+      msg
+    )) {
+      return {
+        code: "DB_SCHEMA_MISSING",
+        httpStatus: 500,
+        clientMessage: "Database schema is missing required tables or columns. Run npm run db:init or verify PostgreSQL DDL privileges.",
+        pgCode: DB_SCHEMA_PG_CODES.has(code) ? code : pgCode,
+        errCode,
+        errName: node.name ?? firstNamed
+      };
+    }
+    if (DB_CONN_PG_CODES.has(code) || DB_CONN_NET_CODES.has(code) || /timeout exceeded when trying to connect|connection terminated unexpectedly|connect ECONNREFUSED|getaddrinfo ENOTFOUND|remaining connection slots|max clients reached|too many clients/i.test(
+      msg
+    )) {
+      return {
+        code: "DB_CONNECTION_ERROR",
+        httpStatus: 500,
+        clientMessage: "Unable to connect to PostgreSQL database. Verify DATABASE_URL host, port, and pooler availability.",
+        pgCode: DB_CONN_PG_CODES.has(code) ? code : pgCode,
+        errCode: DB_CONN_NET_CODES.has(code) ? code : errCode,
+        errName: node.name ?? firstNamed
+      };
+    }
+  }
+  return {
+    code: "INTERNAL_SERVER_ERROR",
+    httpStatus: 500,
+    clientMessage: "Internal server error. Please try again later.",
+    pgCode,
+    errCode,
+    errName: firstNamed
+  };
+}
+function logStructuredServerError(context, err) {
+  const classified = classifyServerError(err);
+  const payload = {
+    level: "error",
+    component: "soc-api",
+    context,
+    code: classified.code,
+    ...classified.pgCode ? { pgCode: classified.pgCode } : {},
+    ...classified.errCode ? { errCode: classified.errCode } : {},
+    ...classified.errName ? { errName: classified.errName } : {},
+    timestamp: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  console.error(JSON.stringify(payload));
+  return classified;
+}
+
 // server/authStore.ts
 var DEFAULT_ORG_ID = "org-acmecorp";
 var VALID_CASE_TRANSITIONS = {
@@ -2977,10 +3721,21 @@ var DatabaseOperationError = class extends Error {
   }
 };
 function wrapDbError(context, error) {
-  console.error(`[SOC DB Error] ${context}:`, error);
+  logStructuredServerError(`db:${context}`, error);
   throw new DatabaseOperationError("Database operation failed. Please try again later.", {
     cause: error
   });
+}
+async function withAutoSchemaInit(operation) {
+  try {
+    return await operation();
+  } catch (error) {
+    if (isUndefinedSchemaError(error)) {
+      await ensureSchemaReadyOnDemand();
+      return await operation();
+    }
+    throw error;
+  }
 }
 function getEnvAdminEmail() {
   return (process.env.SOC_ADMIN_EMAIL ?? "").trim().toLowerCase();
@@ -3070,44 +3825,48 @@ function deriveDisplayName(token, explicitName) {
 }
 async function ensureOrganization(orgId, name, context) {
   try {
-    const db2 = getDb();
-    const initialContext = context ? {
-      companyDomain: context.companyDomain,
-      targetDepartment: context.targetDepartment,
-      vipExecutives: context.vipExecutives.map((v) => ({ ...v }))
-    } : {
-      ...DEFAULT_ORGANIZATION_CONTEXT,
-      vipExecutives: DEFAULT_ORGANIZATION_CONTEXT.vipExecutives.map((v) => ({ ...v }))
-    };
-    await db2.insert(organizations).values({
-      id: orgId,
-      name,
-      companyDomain: initialContext.companyDomain,
-      targetDepartment: initialContext.targetDepartment,
-      vipExecutives: initialContext.vipExecutives,
-      bootstrapLocked: false
-    }).onConflictDoNothing({ target: organizations.id });
-    const [existing] = await db2.select().from(organizations).where(eq(organizations.id, orgId)).limit(1);
-    if (!existing) {
-      throw new Error(`Organization "${orgId}" could not be initialized.`);
-    }
-    return existing;
+    return await withAutoSchemaInit(async () => {
+      const db2 = getDb();
+      const initialContext = context ? {
+        companyDomain: context.companyDomain,
+        targetDepartment: context.targetDepartment,
+        vipExecutives: context.vipExecutives.map((v) => ({ ...v }))
+      } : {
+        ...DEFAULT_ORGANIZATION_CONTEXT,
+        vipExecutives: DEFAULT_ORGANIZATION_CONTEXT.vipExecutives.map((v) => ({ ...v }))
+      };
+      await db2.insert(organizations).values({
+        id: orgId,
+        name,
+        companyDomain: initialContext.companyDomain,
+        targetDepartment: initialContext.targetDepartment,
+        vipExecutives: initialContext.vipExecutives,
+        bootstrapLocked: false
+      }).onConflictDoNothing({ target: organizations.id });
+      const [existing] = await db2.select().from(organizations).where(eq(organizations.id, orgId)).limit(1);
+      if (!existing) {
+        throw new Error(`Organization "${orgId}" could not be initialized.`);
+      }
+      return existing;
+    });
   } catch (error) {
     wrapDbError("ensureOrganization", error);
   }
 }
 async function recordAuditEvent(entry) {
   try {
-    const db2 = getDb();
-    await db2.insert(auditLogs).values({
-      id: crypto2.randomUUID(),
-      orgId: entry.orgId,
-      actorEmail: entry.actorEmail,
-      actorRole: entry.actorRole,
-      action: entry.action,
-      target: entry.target ?? null,
-      outcome: entry.outcome,
-      details: entry.details
+    await withAutoSchemaInit(async () => {
+      const db2 = getDb();
+      await db2.insert(auditLogs).values({
+        id: crypto2.randomUUID(),
+        orgId: entry.orgId,
+        actorEmail: entry.actorEmail,
+        actorRole: entry.actorRole,
+        action: entry.action,
+        target: entry.target ?? null,
+        outcome: entry.outcome,
+        details: entry.details
+      });
     });
   } catch (error) {
     wrapDbError("recordAuditEvent", error);
@@ -3153,11 +3912,13 @@ async function getAuditLogForCase(orgId, caseId) {
 }
 async function isTokenRevoked(rawToken) {
   try {
-    const db2 = getDb();
-    const nowSec = Math.floor(Date.now() / 1e3);
-    const tokenHash = hashToken(rawToken);
-    const [row] = await db2.select({ tokenHash: revokedTokens.tokenHash }).from(revokedTokens).where(and(eq(revokedTokens.tokenHash, tokenHash), gte(revokedTokens.expiresAtSec, nowSec))).limit(1);
-    return Boolean(row);
+    return await withAutoSchemaInit(async () => {
+      const db2 = getDb();
+      const nowSec = Math.floor(Date.now() / 1e3);
+      const tokenHash = hashToken(rawToken);
+      const [row] = await db2.select({ tokenHash: revokedTokens.tokenHash }).from(revokedTokens).where(and(eq(revokedTokens.tokenHash, tokenHash), gte(revokedTokens.expiresAtSec, nowSec))).limit(1);
+      return Boolean(row);
+    });
   } catch (error) {
     wrapDbError("isTokenRevoked", error);
   }
@@ -3198,30 +3959,32 @@ async function isUserSessionValid(uid, tokenIssuedAtSec, rawToken) {
     };
   }
   try {
-    const db2 = getDb();
-    const [record] = await db2.select().from(users).where(eq(users.uid, uid)).limit(1);
-    if (!record) {
-      return {
-        valid: false,
-        status: 401,
-        error: "User profile not provisioned yet. Complete sign-in sync first."
-      };
-    }
-    if (record.status !== "active") {
-      return {
-        valid: false,
-        status: 403,
-        error: "This account has been suspended by a SOC Administrator."
-      };
-    }
-    if (record.revokedAfterSec > 0 && tokenIssuedAtSec <= record.revokedAfterSec) {
-      return {
-        valid: false,
-        status: 401,
-        error: "Session was revoked after sign-out or role suspension. Please sign in again."
-      };
-    }
-    return { valid: true, user: toAuthUser(record) };
+    return await withAutoSchemaInit(async () => {
+      const db2 = getDb();
+      const [record] = await db2.select().from(users).where(eq(users.uid, uid)).limit(1);
+      if (!record) {
+        return {
+          valid: false,
+          status: 401,
+          error: "User profile not provisioned yet. Complete sign-in sync first."
+        };
+      }
+      if (record.status !== "active") {
+        return {
+          valid: false,
+          status: 403,
+          error: "This account has been suspended by a SOC Administrator."
+        };
+      }
+      if (record.revokedAfterSec > 0 && tokenIssuedAtSec <= record.revokedAfterSec) {
+        return {
+          valid: false,
+          status: 401,
+          error: "Session was revoked after sign-out or role suspension. Please sign in again."
+        };
+      }
+      return { valid: true, user: toAuthUser(record) };
+    });
   } catch (error) {
     wrapDbError("isUserSessionValid", error);
   }
@@ -3286,86 +4049,88 @@ async function bootstrapFirstAdminWithFirebase(params) {
     };
   }
   try {
-    const db2 = getDb();
-    await ensureOrganization(orgId, orgId === DEFAULT_ORG_ID ? "AcmeCorp SOC" : orgId);
-    return await db2.transaction(async (tx) => {
-      const [lockedOrg] = await tx.select().from(organizations).where(eq(organizations.id, orgId)).for("update");
-      if (!lockedOrg) {
-        return { ok: false, status: 500, error: "Organization record unavailable." };
-      }
-      const [existingAdmin] = await tx.select({ uid: users.uid }).from(users).where(and(eq(users.orgId, orgId), eq(users.role, "soc_admin"))).limit(1);
-      const [existingCaller] = await tx.select().from(users).where(eq(users.uid, params.token.uid)).limit(1);
-      const allowEnvInitialClaim = orgId === DEFAULT_ORG_ID && Boolean(envAdminEmail) && params.token.email === envAdminEmail && !lockedOrg.bootstrapLocked;
-      if ((lockedOrg.bootstrapLocked || Boolean(existingAdmin)) && !allowEnvInitialClaim) {
-        await tx.insert(auditLogs).values({
-          id: crypto2.randomUUID(),
+    return await withAutoSchemaInit(async () => {
+      const db2 = getDb();
+      await ensureOrganization(orgId, orgId === DEFAULT_ORG_ID ? "AcmeCorp SOC" : orgId);
+      return await db2.transaction(async (tx) => {
+        const [lockedOrg] = await tx.select().from(organizations).where(eq(organizations.id, orgId)).for("update");
+        if (!lockedOrg) {
+          return { ok: false, status: 500, error: "Organization record unavailable." };
+        }
+        const [existingAdmin] = await tx.select({ uid: users.uid }).from(users).where(and(eq(users.orgId, orgId), eq(users.role, "soc_admin"))).limit(1);
+        const [existingCaller] = await tx.select().from(users).where(eq(users.uid, params.token.uid)).limit(1);
+        const allowEnvInitialClaim = orgId === DEFAULT_ORG_ID && Boolean(envAdminEmail) && params.token.email === envAdminEmail && !lockedOrg.bootstrapLocked;
+        if ((lockedOrg.bootstrapLocked || Boolean(existingAdmin)) && !allowEnvInitialClaim) {
+          await tx.insert(auditLogs).values({
+            id: crypto2.randomUUID(),
+            orgId,
+            actorEmail: params.token.email,
+            actorRole: existingCaller?.role ?? "anonymous",
+            action: "ADMIN_BOOTSTRAP",
+            target: params.token.email,
+            outcome: "DENY",
+            details: "Blocked duplicate first-run admin bootstrap attempt (bootstrap permanently locked in PostgreSQL)."
+          });
+          return {
+            ok: false,
+            status: 409,
+            error: "Initial SOC Administrator has already been claimed. Subsequent registrations receive Tier-1 Analyst access."
+          };
+        }
+        const now = /* @__PURE__ */ new Date();
+        const fullName = deriveDisplayName(params.token, params.fullName);
+        const isEnvManaged = Boolean(
+          orgId === DEFAULT_ORG_ID && envAdminEmail && params.token.email === envAdminEmail
+        );
+        const [claimedOrg] = await tx.update(organizations).set({
+          bootstrapLocked: true,
+          bootstrapClaimedByUid: params.token.uid,
+          bootstrapClaimedAt: now,
+          updatedAt: now
+        }).where(and(eq(organizations.id, orgId), eq(organizations.bootstrapLocked, false))).returning({ id: organizations.id });
+        if (!claimedOrg) {
+          return {
+            ok: false,
+            status: 409,
+            error: "Initial SOC Administrator has already been claimed. Subsequent registrations receive Tier-1 Analyst access."
+          };
+        }
+        const [adminRow] = await tx.insert(users).values({
+          uid: params.token.uid,
           orgId,
-          actorEmail: params.token.email,
-          actorRole: existingCaller?.role ?? "anonymous",
-          action: "ADMIN_BOOTSTRAP",
-          target: params.token.email,
-          outcome: "DENY",
-          details: "Blocked duplicate first-run admin bootstrap attempt (bootstrap permanently locked in PostgreSQL)."
-        });
-        return {
-          ok: false,
-          status: 409,
-          error: "Initial SOC Administrator has already been claimed. Subsequent registrations receive Tier-1 Analyst access."
-        };
-      }
-      const now = /* @__PURE__ */ new Date();
-      const fullName = deriveDisplayName(params.token, params.fullName);
-      const isEnvManaged = Boolean(
-        orgId === DEFAULT_ORG_ID && envAdminEmail && params.token.email === envAdminEmail
-      );
-      const [claimedOrg] = await tx.update(organizations).set({
-        bootstrapLocked: true,
-        bootstrapClaimedByUid: params.token.uid,
-        bootstrapClaimedAt: now,
-        updatedAt: now
-      }).where(and(eq(organizations.id, orgId), eq(organizations.bootstrapLocked, false))).returning({ id: organizations.id });
-      if (!claimedOrg) {
-        return {
-          ok: false,
-          status: 409,
-          error: "Initial SOC Administrator has already been claimed. Subsequent registrations receive Tier-1 Analyst access."
-        };
-      }
-      const [adminRow] = await tx.insert(users).values({
-        uid: params.token.uid,
-        orgId,
-        fullName,
-        email: params.token.email,
-        emailVerified: true,
-        role: "soc_admin",
-        status: "active",
-        revokedAfterSec: 0,
-        isEnvManaged,
-        createdAt: now,
-        lastLoginAt: now
-      }).onConflictDoUpdate({
-        target: users.uid,
-        set: {
           fullName,
           email: params.token.email,
           emailVerified: true,
           role: "soc_admin",
           status: "active",
-          lastLoginAt: now,
-          isEnvManaged
-        }
-      }).returning();
-      await tx.insert(auditLogs).values({
-        id: crypto2.randomUUID(),
-        orgId,
-        actorEmail: adminRow.email,
-        actorRole: "soc_admin",
-        action: "ADMIN_BOOTSTRAP",
-        target: adminRow.email,
-        outcome: "ALLOW",
-        details: "Initial SOC Administrator claimed atomically via verified Firebase Auth identity; bootstrap permanently locked."
+          revokedAfterSec: 0,
+          isEnvManaged,
+          createdAt: now,
+          lastLoginAt: now
+        }).onConflictDoUpdate({
+          target: users.uid,
+          set: {
+            fullName,
+            email: params.token.email,
+            emailVerified: true,
+            role: "soc_admin",
+            status: "active",
+            lastLoginAt: now,
+            isEnvManaged
+          }
+        }).returning();
+        await tx.insert(auditLogs).values({
+          id: crypto2.randomUUID(),
+          orgId,
+          actorEmail: adminRow.email,
+          actorRole: "soc_admin",
+          action: "ADMIN_BOOTSTRAP",
+          target: adminRow.email,
+          outcome: "ALLOW",
+          details: "Initial SOC Administrator claimed atomically via verified Firebase Auth identity; bootstrap permanently locked."
+        });
+        return { ok: true, user: toAuthUser(adminRow) };
       });
-      return { ok: true, user: toAuthUser(adminRow) };
     });
   } catch (error) {
     wrapDbError("bootstrapFirstAdminWithFirebase", error);
@@ -3374,104 +4139,106 @@ async function bootstrapFirstAdminWithFirebase(params) {
 async function syncAuthenticatedFirebaseUser(params) {
   const orgId = params.orgId || DEFAULT_ORG_ID;
   try {
-    const db2 = getDb();
-    await ensureOrganization(orgId, orgId === DEFAULT_ORG_ID ? "AcmeCorp SOC" : orgId);
-    const now = /* @__PURE__ */ new Date();
-    const envAdminEmail = getEnvAdminEmail();
-    const [existing] = await db2.select().from(users).where(eq(users.uid, params.token.uid)).limit(1);
-    if (existing) {
-      if (existing.status !== "active") {
+    return await withAutoSchemaInit(async () => {
+      const db2 = getDb();
+      await ensureOrganization(orgId, orgId === DEFAULT_ORG_ID ? "AcmeCorp SOC" : orgId);
+      const now = /* @__PURE__ */ new Date();
+      const envAdminEmail = getEnvAdminEmail();
+      const [existing] = await db2.select().from(users).where(eq(users.uid, params.token.uid)).limit(1);
+      if (existing) {
+        if (existing.status !== "active") {
+          await recordAuditEvent({
+            orgId: existing.orgId,
+            actorEmail: existing.email,
+            actorRole: existing.role,
+            action: "USER_LOGIN",
+            target: existing.email,
+            outcome: "DENY",
+            details: "Sign-in rejected because user account is suspended."
+          });
+          return {
+            ok: false,
+            status: 403,
+            error: "This account has been suspended by a SOC Administrator."
+          };
+        }
+        if (existing.revokedAfterSec > 0 && params.token.iat <= existing.revokedAfterSec) {
+          return {
+            ok: false,
+            status: 401,
+            error: "Session token was revoked after sign-out. Please sign in again."
+          };
+        }
+        const nextFullName = typeof params.fullName === "string" && params.fullName.trim().length >= 2 ? params.fullName.trim().slice(0, 80) : existing.fullName;
+        const enforceEnvAdmin = existing.orgId === DEFAULT_ORG_ID && Boolean(envAdminEmail) && params.token.email === envAdminEmail && params.token.emailVerified;
+        const nextRole = enforceEnvAdmin ? "soc_admin" : existing.role;
+        const nextEnvManaged = enforceEnvAdmin ? true : existing.isEnvManaged;
+        const [updated] = await db2.update(users).set({
+          email: params.token.email,
+          emailVerified: params.token.emailVerified,
+          fullName: nextFullName,
+          role: nextRole,
+          isEnvManaged: nextEnvManaged,
+          lastLoginAt: now
+        }).where(eq(users.uid, existing.uid)).returning();
+        if (enforceEnvAdmin) {
+          await db2.update(organizations).set({ bootstrapLocked: true, updatedAt: now }).where(eq(organizations.id, DEFAULT_ORG_ID));
+        }
         await recordAuditEvent({
-          orgId: existing.orgId,
-          actorEmail: existing.email,
-          actorRole: existing.role,
+          orgId: updated.orgId,
+          actorEmail: updated.email,
+          actorRole: updated.role,
           action: "USER_LOGIN",
-          target: existing.email,
-          outcome: "DENY",
-          details: "Sign-in rejected because user account is suspended."
+          target: updated.email,
+          outcome: "ALLOW",
+          details: `Authenticated via Firebase (${params.token.signInProvider || "firebase"}) with ${updated.role} role.`
         });
-        return {
-          ok: false,
-          status: 403,
-          error: "This account has been suspended by a SOC Administrator."
-        };
+        return { ok: true, user: toAuthUser(updated), created: false };
       }
-      if (existing.revokedAfterSec > 0 && params.token.iat <= existing.revokedAfterSec) {
-        return {
-          ok: false,
-          status: 401,
-          error: "Session token was revoked after sign-out. Please sign in again."
-        };
-      }
-      const nextFullName = typeof params.fullName === "string" && params.fullName.trim().length >= 2 ? params.fullName.trim().slice(0, 80) : existing.fullName;
-      const enforceEnvAdmin = existing.orgId === DEFAULT_ORG_ID && Boolean(envAdminEmail) && params.token.email === envAdminEmail && params.token.emailVerified;
-      const nextRole = enforceEnvAdmin ? "soc_admin" : existing.role;
-      const nextEnvManaged = enforceEnvAdmin ? true : existing.isEnvManaged;
-      const [updated] = await db2.update(users).set({
+      const isEnvAdmin = orgId === DEFAULT_ORG_ID && Boolean(envAdminEmail) && params.token.email === envAdminEmail && params.token.emailVerified;
+      const assignedRole = isEnvAdmin ? "soc_admin" : "tier1_analyst";
+      const inserted = await db2.insert(users).values({
+        uid: params.token.uid,
+        orgId,
+        fullName: deriveDisplayName(params.token, params.fullName),
         email: params.token.email,
         emailVerified: params.token.emailVerified,
-        fullName: nextFullName,
-        role: nextRole,
-        isEnvManaged: nextEnvManaged,
+        role: assignedRole,
+        status: "active",
+        revokedAfterSec: 0,
+        isEnvManaged: isEnvAdmin,
+        createdAt: now,
         lastLoginAt: now
-      }).where(eq(users.uid, existing.uid)).returning();
-      if (enforceEnvAdmin) {
-        await db2.update(organizations).set({ bootstrapLocked: true, updatedAt: now }).where(eq(organizations.id, DEFAULT_ORG_ID));
+      }).onConflictDoNothing({ target: users.uid }).returning();
+      let createdRow = inserted[0];
+      let wasCreated = true;
+      if (!createdRow) {
+        wasCreated = false;
+        const [concurrentRow] = await db2.select().from(users).where(eq(users.uid, params.token.uid)).limit(1);
+        if (!concurrentRow) {
+          return { ok: false, status: 500, error: "Failed to synchronize user profile." };
+        }
+        createdRow = concurrentRow;
+      }
+      if (isEnvAdmin) {
+        await db2.update(organizations).set({
+          bootstrapLocked: true,
+          bootstrapClaimedByUid: createdRow.uid,
+          bootstrapClaimedAt: now,
+          updatedAt: now
+        }).where(eq(organizations.id, DEFAULT_ORG_ID));
       }
       await recordAuditEvent({
-        orgId: updated.orgId,
-        actorEmail: updated.email,
-        actorRole: updated.role,
-        action: "USER_LOGIN",
-        target: updated.email,
+        orgId: createdRow.orgId,
+        actorEmail: createdRow.email,
+        actorRole: createdRow.role,
+        action: wasCreated ? "USER_SIGNUP" : "USER_LOGIN",
+        target: createdRow.email,
         outcome: "ALLOW",
-        details: `Authenticated via Firebase (${params.token.signInProvider || "firebase"}) with ${updated.role} role.`
+        details: isEnvAdmin ? "Provisioned environment-configured SOC Administrator via Firebase Auth." : "Self-registered Firebase user provisioned with default least-privilege Tier-1 Analyst role."
       });
-      return { ok: true, user: toAuthUser(updated), created: false };
-    }
-    const isEnvAdmin = orgId === DEFAULT_ORG_ID && Boolean(envAdminEmail) && params.token.email === envAdminEmail && params.token.emailVerified;
-    const assignedRole = isEnvAdmin ? "soc_admin" : "tier1_analyst";
-    const inserted = await db2.insert(users).values({
-      uid: params.token.uid,
-      orgId,
-      fullName: deriveDisplayName(params.token, params.fullName),
-      email: params.token.email,
-      emailVerified: params.token.emailVerified,
-      role: assignedRole,
-      status: "active",
-      revokedAfterSec: 0,
-      isEnvManaged: isEnvAdmin,
-      createdAt: now,
-      lastLoginAt: now
-    }).onConflictDoNothing({ target: users.uid }).returning();
-    let createdRow = inserted[0];
-    let wasCreated = true;
-    if (!createdRow) {
-      wasCreated = false;
-      const [concurrentRow] = await db2.select().from(users).where(eq(users.uid, params.token.uid)).limit(1);
-      if (!concurrentRow) {
-        return { ok: false, status: 500, error: "Failed to synchronize user profile." };
-      }
-      createdRow = concurrentRow;
-    }
-    if (isEnvAdmin) {
-      await db2.update(organizations).set({
-        bootstrapLocked: true,
-        bootstrapClaimedByUid: createdRow.uid,
-        bootstrapClaimedAt: now,
-        updatedAt: now
-      }).where(eq(organizations.id, DEFAULT_ORG_ID));
-    }
-    await recordAuditEvent({
-      orgId: createdRow.orgId,
-      actorEmail: createdRow.email,
-      actorRole: createdRow.role,
-      action: wasCreated ? "USER_SIGNUP" : "USER_LOGIN",
-      target: createdRow.email,
-      outcome: "ALLOW",
-      details: isEnvAdmin ? "Provisioned environment-configured SOC Administrator via Firebase Auth." : "Self-registered Firebase user provisioned with default least-privilege Tier-1 Analyst role."
+      return { ok: true, user: toAuthUser(createdRow), created: wasCreated };
     });
-    return { ok: true, user: toAuthUser(createdRow), created: wasCreated };
   } catch (error) {
     wrapDbError("syncAuthenticatedFirebaseUser", error);
   }
@@ -3650,24 +4417,26 @@ async function getOrgContextForOrg(orgId) {
 }
 async function setOrgContextForOrg(orgId, next, actor) {
   try {
-    const db2 = getDb();
-    await ensureOrganization(orgId, orgId === DEFAULT_ORG_ID ? "AcmeCorp SOC" : orgId);
-    const [updated] = await db2.update(organizations).set({
-      companyDomain: next.companyDomain,
-      targetDepartment: next.targetDepartment,
-      vipExecutives: next.vipExecutives.map((v) => ({ ...v })),
-      updatedAt: /* @__PURE__ */ new Date()
-    }).where(eq(organizations.id, orgId)).returning();
-    await recordAuditEvent({
-      orgId,
-      actorEmail: actor.email,
-      actorRole: actor.role,
-      action: "ORG_CONTEXT_UPDATED",
-      target: updated.companyDomain,
-      outcome: "ALLOW",
-      details: `Updated org domain (${updated.companyDomain}) and ${updated.vipExecutives.length} VIP executives.`
+    return await withAutoSchemaInit(async () => {
+      const db2 = getDb();
+      await ensureOrganization(orgId, orgId === DEFAULT_ORG_ID ? "AcmeCorp SOC" : orgId);
+      const [updated] = await db2.update(organizations).set({
+        companyDomain: next.companyDomain,
+        targetDepartment: next.targetDepartment,
+        vipExecutives: next.vipExecutives.map((v) => ({ ...v })),
+        updatedAt: /* @__PURE__ */ new Date()
+      }).where(eq(organizations.id, orgId)).returning();
+      await recordAuditEvent({
+        orgId,
+        actorEmail: actor.email,
+        actorRole: actor.role,
+        action: "ORG_CONTEXT_UPDATED",
+        target: updated.companyDomain,
+        outcome: "ALLOW",
+        details: `Updated org domain (${updated.companyDomain}) and ${updated.vipExecutives.length} VIP executives.`
+      });
+      return toOrgContext(updated);
     });
-    return toOrgContext(updated);
   } catch (error) {
     wrapDbError("setOrgContextForOrg", error);
   }
@@ -4074,378 +4843,6 @@ function filterReportForRole(report, role) {
       sentinelKql: "// Restricted by Principle of Least Privilege: Tier-2 Responder or SOC Admin clearance required to access raw SIEM hunt queries.",
       wazuhOpenSearch: "// Restricted by Principle of Least Privilege: Tier-2 Responder or SOC Admin clearance required to access raw SIEM hunt queries."
     }
-  };
-}
-
-// server/firebaseAdmin.ts
-import {
-  cert,
-  getApp,
-  getApps,
-  initializeApp
-} from "firebase-admin/app";
-import { getAuth } from "firebase-admin/auth";
-
-// firebase-applet-config.json
-var firebase_applet_config_default = {
-  projectId: "basic-park-0q7xb",
-  appId: "1:181242873558:web:d99266d391cd717f83eb77",
-  apiKey: "AIzaSyDiu7XftQZvZ06Bmpw7e94jY2u1HfvJhUY",
-  authDomain: "basic-park-0q7xb.firebaseapp.com",
-  firestoreDatabaseId: "ai-studio-socphishingbectr-9c527b53-6ae0-45ba-bd52-4ba8ef13f9d2",
-  storageBucket: "basic-park-0q7xb.firebasestorage.app",
-  messagingSenderId: "181242873558",
-  measurementId: "",
-  oAuthClientId: "181242873558-f8qfbn85irfugf8vc403135m5p0ujs16.apps.googleusercontent.com",
-  recaptchaSiteKey: ""
-};
-
-// server/firebaseAdmin.ts
-var TokenVerificationError = class extends Error {
-  constructor(code, message) {
-    super(message);
-    this.name = "TokenVerificationError";
-    this.code = code;
-  }
-};
-var SIMPLE_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-var DEFAULT_FIREBASE_PROJECT_ID = "basic-park-0q7xb";
-var VALID_GCP_PROJECT_ID_REGEX = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
-var PEM_KEY_REGEX = /^-----BEGIN (?:RSA )?PRIVATE KEY-----\n([A-Za-z0-9+/=\n]{64,})\n-----END (?:RSA )?PRIVATE KEY-----$/;
-var loggedStaleProjectIdWarning = false;
-var loggedStaleServiceAccountWarning = false;
-function isStaleNonJsonPlaceholder(value) {
-  if (typeof value !== "string") return false;
-  const trimmed = value.trim();
-  return trimmed.length > 0 && trimmed.length < 16 && !/[{}"'[\]:]/.test(trimmed);
-}
-function getAppletProjectId() {
-  const staticId = typeof firebase_applet_config_default?.projectId === "string" ? firebase_applet_config_default.projectId.trim() : "";
-  if (staticId && staticId !== "remixed-project-id" && VALID_GCP_PROJECT_ID_REGEX.test(staticId)) {
-    return staticId;
-  }
-  return DEFAULT_FIREBASE_PROJECT_ID;
-}
-function escapeRawNewlinesInJsonStrings(input) {
-  let out = "";
-  let inString = false;
-  let escaped = false;
-  for (let i = 0; i < input.length; i += 1) {
-    const ch = input[i];
-    if (inString) {
-      if (escaped) {
-        out += ch;
-        escaped = false;
-      } else if (ch === "\\") {
-        out += ch;
-        escaped = true;
-      } else if (ch === '"') {
-        out += ch;
-        inString = false;
-      } else if (ch === "\r") {
-        if (input[i + 1] === "\n") {
-          i += 1;
-        }
-        out += "\\n";
-      } else if (ch === "\n") {
-        out += "\\n";
-      } else {
-        out += ch;
-      }
-    } else {
-      if (ch === '"') {
-        inString = true;
-      }
-      out += ch;
-    }
-  }
-  return out;
-}
-function isPlainObject(val) {
-  return Boolean(val && typeof val === "object" && !Array.isArray(val));
-}
-function parseRawServiceAccountObject(rawInput) {
-  if (isPlainObject(rawInput)) {
-    return rawInput;
-  }
-  if (typeof rawInput !== "string") {
-    throw new TokenVerificationError(
-      "CONFIG_ERROR",
-      "FIREBASE_SERVICE_ACCOUNT_JSON is not valid JSON. Provide a valid Firebase service-account JSON object or unset FIREBASE_SERVICE_ACCOUNT_JSON in Google AI Studio."
-    );
-  }
-  let candidate = rawInput.replace(/^\uFEFF/, "").trim();
-  if (candidate.length >= 2 && candidate.startsWith("'") && candidate.endsWith("'")) {
-    candidate = candidate.slice(1, -1).trim();
-  }
-  const attempts = [
-    () => {
-      const first = JSON.parse(candidate);
-      if (typeof first === "string" && first.trim().startsWith("{")) {
-        return JSON.parse(first.trim());
-      }
-      return first;
-    },
-    () => {
-      const escaped = escapeRawNewlinesInJsonStrings(candidate);
-      return JSON.parse(escaped);
-    },
-    () => {
-      let b64Source = candidate;
-      if (b64Source.length >= 2 && b64Source.startsWith('"') && b64Source.endsWith('"')) {
-        b64Source = b64Source.slice(1, -1).trim();
-      }
-      const compact = b64Source.replace(/\s+/g, "");
-      if (compact.length < 64 || !/^[A-Za-z0-9+/=_-]+$/.test(compact)) {
-        throw new Error("Not base64");
-      }
-      const standardB64 = compact.replace(/-/g, "+").replace(/_/g, "/");
-      const decoded = Buffer.from(standardB64, "base64").toString("utf8").replace(/^\uFEFF/, "").trim();
-      if (!decoded.startsWith("{")) {
-        throw new Error("Decoded base64 is not a JSON object");
-      }
-      try {
-        return JSON.parse(decoded);
-      } catch {
-        return JSON.parse(escapeRawNewlinesInJsonStrings(decoded));
-      }
-    }
-  ];
-  for (const attempt of attempts) {
-    try {
-      const parsed = attempt();
-      if (isPlainObject(parsed)) {
-        return parsed;
-      }
-    } catch {
-    }
-  }
-  throw new TokenVerificationError(
-    "CONFIG_ERROR",
-    "FIREBASE_SERVICE_ACCOUNT_JSON is not valid JSON. Provide a valid Firebase service-account JSON object (raw or Base64-encoded), or remove FIREBASE_SERVICE_ACCOUNT_JSON to use automatic project-ID token verification."
-  );
-}
-function normalizeAndValidatePrivateKey(rawKey) {
-  if (typeof rawKey !== "string" || rawKey.trim().length === 0) {
-    throw new TokenVerificationError(
-      "CONFIG_ERROR",
-      "FIREBASE_SERVICE_ACCOUNT_JSON is missing required field: private_key."
-    );
-  }
-  let normalized = rawKey.trim();
-  if (normalized.startsWith('"') && normalized.endsWith('"') || normalized.startsWith("'") && normalized.endsWith("'")) {
-    normalized = normalized.slice(1, -1).trim();
-  }
-  normalized = normalized.replace(/\\\\r\\\\n/g, "\n").replace(/\\\\n/g, "\n").replace(/\\r\\n/g, "\n").replace(/\\n/g, "\n").replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
-  if (!PEM_KEY_REGEX.test(normalized)) {
-    throw new TokenVerificationError(
-      "CONFIG_ERROR",
-      "FIREBASE_SERVICE_ACCOUNT_JSON contains an invalid private_key format. Ensure PEM BEGIN/END markers and \\n newline escapes are intact."
-    );
-  }
-  return `${normalized}
-`;
-}
-function resolveFirebaseAdminConfig(env = process.env, appletProjectIdOverride) {
-  const appletProjectId = appletProjectIdOverride !== void 0 ? appletProjectIdOverride.trim() : getAppletProjectId();
-  const envProjectId = typeof env.FIREBASE_PROJECT_ID === "string" ? env.FIREBASE_PROJECT_ID.trim() : "";
-  const isAiStudioRuntime = typeof env.APPLET_ID === "string" && env.APPLET_ID.trim().length > 0;
-  let effectiveProjectId = appletProjectId;
-  if (envProjectId) {
-    const envIsValidGcpProjectId = VALID_GCP_PROJECT_ID_REGEX.test(envProjectId);
-    if (appletProjectId && envProjectId !== appletProjectId) {
-      if (!envIsValidGcpProjectId && isAiStudioRuntime) {
-        if (!loggedStaleProjectIdWarning) {
-          loggedStaleProjectIdWarning = true;
-          console.warn(
-            `[Firebase Admin] Ignoring invalid non-GCP FIREBASE_PROJECT_ID placeholder in AI Studio runtime; using authoritative project "${appletProjectId}" from firebase-applet-config.json.`
-          );
-        }
-      } else {
-        throw new TokenVerificationError(
-          "CONFIG_ERROR",
-          `Firebase project ID mismatch: FIREBASE_PROJECT_ID ("${envProjectId}") does not match the configured Firebase project ID ("${appletProjectId}").`
-        );
-      }
-    } else if (!appletProjectId) {
-      if (!envIsValidGcpProjectId) {
-        throw new TokenVerificationError(
-          "CONFIG_ERROR",
-          `Invalid FIREBASE_PROJECT_ID ("${envProjectId}"). Provide a valid Google Cloud / Firebase project ID.`
-        );
-      }
-      effectiveProjectId = envProjectId;
-    }
-  }
-  if (!effectiveProjectId || !VALID_GCP_PROJECT_ID_REGEX.test(effectiveProjectId)) {
-    throw new TokenVerificationError(
-      "CONFIG_ERROR",
-      "Firebase projectId is not configured. Ensure firebase-applet-config.json contains a valid projectId or set FIREBASE_PROJECT_ID."
-    );
-  }
-  const rawServiceAccount = env.FIREBASE_SERVICE_ACCOUNT_JSON;
-  const isUnset = rawServiceAccount === void 0 || rawServiceAccount === null || typeof rawServiceAccount === "string" && rawServiceAccount.trim() === "";
-  const isStaleAiStudioServiceAccountPlaceholder = isAiStudioRuntime && Boolean(appletProjectId) && isStaleNonJsonPlaceholder(rawServiceAccount);
-  if (isStaleAiStudioServiceAccountPlaceholder && !loggedStaleServiceAccountWarning) {
-    loggedStaleServiceAccountWarning = true;
-    console.warn(
-      `[Firebase Admin] Ignoring stale non-JSON FIREBASE_SERVICE_ACCOUNT_JSON placeholder in AI Studio runtime; using project-ID token verification for "${effectiveProjectId}".`
-    );
-  }
-  if (isUnset || isStaleAiStudioServiceAccountPlaceholder) {
-    return {
-      mode: "project_id_only",
-      projectId: effectiveProjectId,
-      serviceAccount: null,
-      upstreamCheckRevokedEnabled: false
-    };
-  }
-  const parsedObj = parseRawServiceAccountObject(rawServiceAccount);
-  if (("apiKey" in parsedObj || "authDomain" in parsedObj || "messagingSenderId" in parsedObj) && !("private_key" in parsedObj || "privateKey" in parsedObj)) {
-    throw new TokenVerificationError(
-      "CONFIG_ERROR",
-      "FIREBASE_SERVICE_ACCOUNT_JSON contains a Firebase Web SDK configuration instead of a Firebase Admin service account. Do not use web API config as a service account; either provide a service-account JSON or remove FIREBASE_SERVICE_ACCOUNT_JSON."
-    );
-  }
-  const saProjectIdRaw = parsedObj.project_id ?? parsedObj.projectId;
-  const saProjectId = typeof saProjectIdRaw === "string" ? saProjectIdRaw.trim() : "";
-  if (!saProjectId) {
-    throw new TokenVerificationError(
-      "CONFIG_ERROR",
-      "FIREBASE_SERVICE_ACCOUNT_JSON is missing required field: project_id."
-    );
-  }
-  const saClientEmailRaw = parsedObj.client_email ?? parsedObj.clientEmail;
-  const saClientEmail = typeof saClientEmailRaw === "string" ? saClientEmailRaw.trim() : "";
-  if (!saClientEmail || !SIMPLE_EMAIL_REGEX.test(saClientEmail)) {
-    throw new TokenVerificationError(
-      "CONFIG_ERROR",
-      "FIREBASE_SERVICE_ACCOUNT_JSON is missing a valid required field: client_email."
-    );
-  }
-  const normalizedPrivateKey = normalizeAndValidatePrivateKey(
-    parsedObj.private_key ?? parsedObj.privateKey
-  );
-  if (saProjectId !== effectiveProjectId) {
-    throw new TokenVerificationError(
-      "CONFIG_ERROR",
-      `Firebase project ID mismatch: service account project_id ("${saProjectId}") does not match the configured Firebase project ("${effectiveProjectId}").`
-    );
-  }
-  const isProd = env.NODE_ENV === "production";
-  const upstreamCheckRevokedEnabled = isProd ? true : env.FIREBASE_CHECK_REVOKED !== "false";
-  return {
-    mode: "service_account",
-    projectId: effectiveProjectId,
-    serviceAccount: {
-      projectId: saProjectId,
-      clientEmail: saClientEmail,
-      privateKey: normalizedPrivateKey
-    },
-    upstreamCheckRevokedEnabled
-  };
-}
-function getFirebaseProjectId() {
-  const appletId = getAppletProjectId();
-  if (appletId) return appletId;
-  return (process.env.FIREBASE_PROJECT_ID ?? "").trim();
-}
-function getFirebaseAdminConfigStatus(env = process.env) {
-  try {
-    const resolved = resolveFirebaseAdminConfig(env);
-    return {
-      ok: true,
-      mode: resolved.mode,
-      projectId: resolved.projectId,
-      upstreamCheckRevokedEnabled: resolved.upstreamCheckRevokedEnabled
-    };
-  } catch (err) {
-    const message = err instanceof TokenVerificationError ? err.message : "Firebase Admin SDK configuration is invalid.";
-    return {
-      ok: false,
-      mode: "invalid",
-      projectId: getFirebaseProjectId(),
-      upstreamCheckRevokedEnabled: false,
-      configError: message
-    };
-  }
-}
-var cachedAdminApp = null;
-var cachedConfig = null;
-function getFirebaseAdminApp(env = process.env) {
-  const config = resolveFirebaseAdminConfig(env);
-  if (cachedAdminApp && cachedConfig) {
-    return { app: cachedAdminApp, config: cachedConfig };
-  }
-  if (getApps().length > 0) {
-    cachedAdminApp = getApp();
-    cachedConfig = config;
-    return { app: cachedAdminApp, config: cachedConfig };
-  }
-  if (config.serviceAccount) {
-    try {
-      cachedAdminApp = initializeApp({
-        credential: cert(config.serviceAccount),
-        projectId: config.projectId
-      });
-      cachedConfig = config;
-      return { app: cachedAdminApp, config: cachedConfig };
-    } catch {
-      throw new TokenVerificationError(
-        "CONFIG_ERROR",
-        "Failed to initialize Firebase Admin SDK with FIREBASE_SERVICE_ACCOUNT_JSON. Verify the private_key and service-account credentials."
-      );
-    }
-  }
-  cachedAdminApp = initializeApp({ projectId: config.projectId });
-  cachedConfig = config;
-  return { app: cachedAdminApp, config: cachedConfig };
-}
-async function verifyFirebaseIdToken(idToken) {
-  if (!idToken || typeof idToken !== "string" || idToken.split(".").length !== 3) {
-    throw new TokenVerificationError("INVALID", "Malformed Firebase ID token.");
-  }
-  const { app: app2, config } = getFirebaseAdminApp();
-  const adminAuth = getAuth(app2);
-  let decoded;
-  try {
-    decoded = await adminAuth.verifyIdToken(idToken, config.upstreamCheckRevokedEnabled);
-  } catch (err) {
-    const firebaseErr = err;
-    const code = firebaseErr?.code ?? "";
-    if (code === "auth/id-token-expired") {
-      throw new TokenVerificationError(
-        "EXPIRED",
-        "Firebase session token has expired. Please refresh your session or sign in again."
-      );
-    }
-    if (code === "auth/id-token-revoked" || code === "auth/user-disabled") {
-      throw new TokenVerificationError(
-        "REVOKED",
-        "Firebase session has been revoked or disabled. Please sign in again."
-      );
-    }
-    throw new TokenVerificationError(
-      "INVALID",
-      "Invalid Firebase ID token. Authentication rejected."
-    );
-  }
-  const email = (decoded.email ?? "").trim().toLowerCase();
-  if (!decoded.uid || !email) {
-    throw new TokenVerificationError(
-      "INVALID",
-      "Firebase token is missing required uid or email claims."
-    );
-  }
-  return {
-    uid: decoded.uid,
-    email,
-    emailVerified: Boolean(decoded.email_verified),
-    name: typeof decoded.name === "string" ? decoded.name.trim() : void 0,
-    authTime: typeof decoded.auth_time === "number" ? decoded.auth_time : decoded.iat,
-    iat: decoded.iat,
-    exp: decoded.exp,
-    signInProvider: decoded.firebase?.sign_in_provider
   };
 }
 
@@ -4982,8 +5379,6 @@ function attachDeterministicRemediationTemplates(params) {
 }
 
 // server.ts
-var __filename = fileURLToPath(import.meta.url);
-var __dirname = path.dirname(__filename);
 var ALLOWED_IMAGE_MIMES = /* @__PURE__ */ new Set(["image/png", "image/jpeg", "image/webp"]);
 var MAX_HEADERS_LENGTH = 12e4;
 var MAX_BODY_LENGTH = 2e5;
@@ -5475,6 +5870,28 @@ function createApiApp(options) {
   const app2 = express();
   app2.set("trust proxy", 1);
   app2.disable("x-powered-by");
+  app2.use((req, _res, next) => {
+    const rawUrl = req.url || "/";
+    const qIndex = rawUrl.indexOf("?");
+    const pathname = qIndex === -1 ? rawUrl : rawUrl.slice(0, qIndex);
+    if (pathname === "/api/index" || pathname === "/api/index.mjs") {
+      const params = new URLSearchParams(qIndex === -1 ? "" : rawUrl.slice(qIndex + 1));
+      const rewrittenPath = params.get("__path");
+      if (rewrittenPath) {
+        params.delete("__path");
+        const normalizedSubpath = rewrittenPath.replace(/^\/+/, "");
+        const remainingQuery = params.toString();
+        req.url = `/api/${normalizedSubpath}${remainingQuery ? `?${remainingQuery}` : ""}`;
+      } else {
+        const headerPath = (typeof req.headers["x-vercel-original-path"] === "string" ? req.headers["x-vercel-original-path"] : typeof req.headers["x-invoke-path"] === "string" ? req.headers["x-invoke-path"] : "") || "";
+        if (headerPath.startsWith("/api/") && headerPath !== "/api/index" && headerPath !== "/api/index.mjs") {
+          const remainingQuery = params.toString();
+          req.url = `${headerPath}${remainingQuery ? `?${remainingQuery}` : ""}`;
+        }
+      }
+    }
+    next();
+  });
   app2.use(express.json({ limit: "4mb" }));
   app2.use(express.urlencoded({ extended: false, limit: "4mb" }));
   app2.use("/api", (_req, res, next) => {
@@ -5488,9 +5905,12 @@ function createApiApp(options) {
     next();
   });
   function sendInternalError(res, context, err) {
-    console.error(`[SOC API Error] ${context}:`, err);
+    const diagnostic = logStructuredServerError(context, err);
     if (!res.headersSent) {
-      res.status(500).json({ error: "Internal server error. Please try again later." });
+      res.status(diagnostic.httpStatus).json({
+        error: diagnostic.clientMessage,
+        code: diagnostic.code
+      });
     }
   }
   async function verifyBearerToken(req, res) {
@@ -5510,12 +5930,24 @@ function createApiApp(options) {
       return true;
     } catch (err) {
       if (err instanceof TokenVerificationError) {
-        const status = err.code === "CONFIG_ERROR" ? 500 : 401;
-        res.status(status).json({ error: err.message, code: err.code });
+        if (err.code === "CONFIG_ERROR") {
+          logStructuredServerError(`${req.method} ${req.path} (verifyBearerToken)`, err);
+          res.status(500).json({
+            error: err.message,
+            code: "CONFIG_ERROR",
+            diagnosticCode: "FIREBASE_CREDENTIAL_ERROR"
+          });
+          return false;
+        }
+        res.status(401).json({ error: err.message, code: err.code });
         return false;
       }
       if (err instanceof Error && err.name === "DatabaseOperationError") {
-        sendInternalError(res, "verifyBearerToken", err);
+        sendInternalError(res, `${req.method} ${req.path} (verifyBearerToken)`, err);
+        return false;
+      }
+      if (classifyServerError(err).code === "FIREBASE_CREDENTIAL_ERROR") {
+        sendInternalError(res, `${req.method} ${req.path} (verifyBearerToken)`, err);
         return false;
       }
       res.status(401).json({ error: "Invalid or expired Firebase ID token." });
@@ -6540,7 +6972,13 @@ ${compactedQrBlock}
       }
     }
   );
-  app2.use((err, _req, res, next) => {
+  app2.use("/api", (req, res) => {
+    res.status(404).json({
+      error: `API endpoint not found: ${req.method} ${req.originalUrl || req.url}`,
+      code: "NOT_FOUND"
+    });
+  });
+  app2.use((err, req, res, next) => {
     if (res.headersSent) {
       next(err);
       return;
@@ -6561,46 +6999,25 @@ ${compactedQrBlock}
       });
       return;
     }
+    if (req.path.startsWith("/api")) {
+      sendInternalError(res, `${req.method} ${req.path}`, err);
+      return;
+    }
     next(err);
   });
   return app2;
 }
 var app = createApiApp();
 var server_default = app;
-var IS_VERCEL_BUNDLE = true;
-async function startServer() {
-  const localApp = createApiApp();
-  const port = Number(process.env.PORT) || 3e3;
-  const isProd = process.env.NODE_ENV === "production";
-  if (isProd) {
-    const distDir = path.resolve(__dirname, "dist");
-    localApp.use(express.static(distDir));
-    localApp.get("*", (_req, res) => {
-      const indexFile = path.join(distDir, "index.html");
-      if (fs.existsSync(indexFile)) {
-        res.sendFile(indexFile);
-      } else {
-        res.status(404).send("Build output not found. Run npm run build first.");
-      }
+if (false) {
+  const entryFilename = fileURLToPath(import.meta.url);
+  const isMainModule = Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(entryFilename);
+  if (isMainModule) {
+    startServer().catch((err) => {
+      console.error("Failed to start server:", err);
+      process.exit(1);
     });
-  } else {
-    const { createServer: createViteServer } = await import("vite");
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: "spa"
-    });
-    localApp.use(vite.middlewares);
   }
-  localApp.listen(port, "0.0.0.0", () => {
-    console.log(`SOC Phishing & BEC Triage Copilot server listening on http://0.0.0.0:${port}`);
-  });
-}
-var isMainModule = !IS_VERCEL_BUNDLE && Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(__filename);
-if (!IS_VERCEL_BUNDLE && isMainModule && !process.env.VERCEL) {
-  startServer().catch((err) => {
-    console.error("Failed to start server:", err);
-    process.exit(1);
-  });
 }
 
 // server/vercelEntry.ts

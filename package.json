@@ -3,11 +3,14 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
+  "engines": {
+    "node": "22.x"
+  },
   "scripts": {
     "dev": "tsx server.ts",
     "start": "node server.ts",
     "build": "vite build && npm run build:api",
-    "build:api": "esbuild server/vercelEntry.ts --bundle --platform=node --target=node20 --format=esm --packages=external --define:__VERCEL_SERVERLESS_BUNDLE__=true --outfile=api/index.mjs",
+    "build:api": "esbuild server/vercelEntry.ts --bundle --platform=node --target=node22 --format=esm --packages=external --define:__VERCEL_SERVERLESS_BUNDLE__=true --outfile=api/index.mjs",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js api/index.mjs",
     "lint": "tsc --noEmit",

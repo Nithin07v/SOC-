@@ -21,6 +21,7 @@ import type {
 import { ROLE_PERMISSIONS } from '../src/types/auth.ts';
 import type { CaseStatus, OrganizationContext, TriageReport, VerdictType } from '../src/types/triage.ts';
 import { DEFAULT_ORGANIZATION_CONTEXT } from '../src/data/sampleEmails.ts';
+import { logStructuredServerError } from './errorDiagnostics.ts';
 import type { VerifiedFirebaseToken } from './firebaseAdmin.ts';
 
 export const DEFAULT_ORG_ID = 'org-acmecorp';
@@ -77,7 +78,7 @@ export class DatabaseOperationError extends Error {
 }
 
 function wrapDbError(context: string, error: unknown): never {
-  console.error(`[SOC DB Error] ${context}:`, error);
+  logStructuredServerError(`db:${context}`, error);
   throw new DatabaseOperationError('Database operation failed. Please try again later.', {
     cause: error,
   });
@@ -250,16 +251,18 @@ export async function recordAuditEvent(
   entry: Omit<AuditLogEntry, 'id' | 'timestamp'>
 ): Promise<void> {
   try {
-    const db = getDb();
-    await db.insert(auditLogs).values({
-      id: crypto.randomUUID(),
-      orgId: entry.orgId,
-      actorEmail: entry.actorEmail,
-      actorRole: entry.actorRole,
-      action: entry.action,
-      target: entry.target ?? null,
-      outcome: entry.outcome,
-      details: entry.details,
+    await withAutoSchemaInit(async () => {
+      const db = getDb();
+      await db.insert(auditLogs).values({
+        id: crypto.randomUUID(),
+        orgId: entry.orgId,
+        actorEmail: entry.actorEmail,
+        actorRole: entry.actorRole,
+        action: entry.action,
+        target: entry.target ?? null,
+        outcome: entry.outcome,
+        details: entry.details,
+      });
     });
   } catch (error) {
     wrapDbError('recordAuditEvent', error);
@@ -394,33 +397,35 @@ export async function isUserSessionValid(
   }
 
   try {
-    const db = getDb();
-    const [record] = await db.select().from(users).where(eq(users.uid, uid)).limit(1);
-    if (!record) {
-      return {
-        valid: false,
-        status: 401,
-        error: 'User profile not provisioned yet. Complete sign-in sync first.',
-      };
-    }
+    return await withAutoSchemaInit(async () => {
+      const db = getDb();
+      const [record] = await db.select().from(users).where(eq(users.uid, uid)).limit(1);
+      if (!record) {
+        return {
+          valid: false as const,
+          status: 401,
+          error: 'User profile not provisioned yet. Complete sign-in sync first.',
+        };
+      }
 
-    if (record.status !== 'active') {
-      return {
-        valid: false,
-        status: 403,
-        error: 'This account has been suspended by a SOC Administrator.',
-      };
-    }
+      if (record.status !== 'active') {
+        return {
+          valid: false as const,
+          status: 403,
+          error: 'This account has been suspended by a SOC Administrator.',
+        };
+      }
 
-    if (record.revokedAfterSec > 0 && tokenIssuedAtSec <= record.revokedAfterSec) {
-      return {
-        valid: false,
-        status: 401,
-        error: 'Session was revoked after sign-out or role suspension. Please sign in again.',
-      };
-    }
+      if (record.revokedAfterSec > 0 && tokenIssuedAtSec <= record.revokedAfterSec) {
+        return {
+          valid: false as const,
+          status: 401,
+          error: 'Session was revoked after sign-out or role suspension. Please sign in again.',
+        };
+      }
 
-    return { valid: true, user: toAuthUser(record) };
+      return { valid: true as const, user: toAuthUser(record) };
+    });
   } catch (error) {
     wrapDbError('isUserSessionValid', error);
   }
@@ -520,10 +525,13 @@ export async function bootstrapFirstAdminWithFirebase(params: {
   }
 
   try {
-    const db = getDb();
-    await ensureOrganization(orgId, orgId === DEFAULT_ORG_ID ? 'AcmeCorp SOC' : orgId);
+    return await withAutoSchemaInit<
+      { ok: true; user: AuthUser } | { ok: false; status: number; error: string }
+    >(async () => {
+      const db = getDb();
+      await ensureOrganization(orgId, orgId === DEFAULT_ORG_ID ? 'AcmeCorp SOC' : orgId);
 
-    return await db.transaction(async (tx) => {
+      return await db.transaction(async (tx) => {
       // Lock the organization row exclusively for the duration of the bootstrap transaction
       const [lockedOrg] = await tx
         .select()
@@ -642,6 +650,7 @@ export async function bootstrapFirstAdminWithFirebase(params: {
       });
 
       return { ok: true as const, user: toAuthUser(adminRow) };
+      });
     });
   } catch (error) {
     wrapDbError('bootstrapFirstAdminWithFirebase', error);
@@ -665,6 +674,9 @@ export async function syncAuthenticatedFirebaseUser(params: {
   const orgId = params.orgId || DEFAULT_ORG_ID;
 
   try {
+    return await withAutoSchemaInit<
+      { ok: true; user: AuthUser; created: boolean } | { ok: false; status: number; error: string }
+    >(async () => {
     const db = getDb();
     await ensureOrganization(orgId, orgId === DEFAULT_ORG_ID ? 'AcmeCorp SOC' : orgId);
     const now = new Date();
@@ -817,6 +829,7 @@ export async function syncAuthenticatedFirebaseUser(params: {
     });
 
     return { ok: true, user: toAuthUser(createdRow), created: wasCreated };
+    });
   } catch (error) {
     wrapDbError('syncAuthenticatedFirebaseUser', error);
   }
@@ -1056,8 +1069,9 @@ export async function setOrgContextForOrg(
   actor: AuthUser
 ): Promise<OrganizationContext> {
   try {
-    const db = getDb();
-    await ensureOrganization(orgId, orgId === DEFAULT_ORG_ID ? 'AcmeCorp SOC' : orgId);
+    return await withAutoSchemaInit<OrganizationContext>(async () => {
+      const db = getDb();
+      await ensureOrganization(orgId, orgId === DEFAULT_ORG_ID ? 'AcmeCorp SOC' : orgId);
     const [updated] = await db
       .update(organizations)
       .set({
@@ -1079,7 +1093,8 @@ export async function setOrgContextForOrg(
       details: `Updated org domain (${updated.companyDomain}) and ${updated.vipExecutives.length} VIP executives.`,
     });
 
-    return toOrgContext(updated);
+      return toOrgContext(updated);
+    });
   } catch (error) {
     wrapDbError('setOrgContextForOrg', error);
   }

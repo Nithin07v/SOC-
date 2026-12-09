@@ -181,11 +181,15 @@ function parseRawServiceAccountObject(rawInput: unknown): Record<string, unknown
       }
       const standardB64 = compact.replace(/-/g, '+').replace(/_/g, '/');
       const decoded = Buffer.from(standardB64, 'base64').toString('utf8').replace(/^\uFEFF/, '').trim();
-      if (!decoded.startsWith('{')) {
+      if (!decoded.startsWith('{') && !decoded.startsWith('"')) {
         throw new Error('Decoded base64 is not a JSON object');
       }
       try {
-        return JSON.parse(decoded) as unknown;
+        const parsed = JSON.parse(decoded) as unknown;
+        if (typeof parsed === 'string' && parsed.trim().startsWith('{')) {
+          return JSON.parse(parsed.trim()) as unknown;
+        }
+        return parsed;
       } catch {
         return JSON.parse(escapeRawNewlinesInJsonStrings(decoded)) as unknown;
       }
@@ -238,6 +242,10 @@ export function normalizeAndValidatePrivateKey(rawKey: unknown): string {
     .replace(/\\n/g, '\n')
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .join('\n')
     .trim();
 
   // If the PEM header/footer were collapsed onto one line with spaces instead of newlines, reject
@@ -494,6 +502,7 @@ export async function verifyFirebaseIdToken(
   } catch (err: unknown) {
     const firebaseErr = err as { code?: string; message?: string };
     const code = firebaseErr?.code ?? '';
+    const message = typeof firebaseErr?.message === 'string' ? firebaseErr.message : '';
 
     if (code === 'auth/id-token-expired') {
       throw new TokenVerificationError(
@@ -510,9 +519,21 @@ export async function verifyFirebaseIdToken(
     if (
       code === 'app/invalid-credential' ||
       code === 'auth/invalid-credential' ||
-      code === 'auth/insufficient-permission'
+      code === 'auth/insufficient-permission' ||
+      code === 'auth/project-not-found' ||
+      /invalid_grant|DECODER routines|Could not load the default credentials|PERMISSION_DENIED/i.test(
+        message
+      )
     ) {
-      console.error(`[Firebase Admin] Credential/IAM error during verifyIdToken (${code}).`);
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          component: 'firebase-admin',
+          code: 'FIREBASE_CREDENTIAL_ERROR',
+          firebaseCode: code || 'unknown',
+          timestamp: new Date().toISOString(),
+        })
+      );
       throw new TokenVerificationError(
         'CONFIG_ERROR',
         'Firebase Admin SDK credentials are invalid or lack permission to verify sessions. Check FIREBASE_SERVICE_ACCOUNT_JSON.'

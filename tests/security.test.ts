@@ -24,6 +24,7 @@ import {
   TokenVerificationError,
   type VerifiedFirebaseToken,
 } from '../server/firebaseAdmin.ts';
+import { classifyServerError } from '../server/errorDiagnostics.ts';
 import { getQuotaSnapshot, recordGeminiUsage } from '../server/quotaStore.ts';
 import {
   assertSafePowerShellTemplate,
@@ -1798,5 +1799,101 @@ describe('SOC Copilot Security, PostgreSQL Persistence & PowerShell Injection Re
     assert.ok(eradicate.commandOrRule.includes('-Confirm:$true'));
     assert.doesNotThrow(() => assertSafePowerShellTemplate(eradicate.simulationCommand));
     assert.doesNotThrow(() => assertSafePowerShellTemplate(eradicate.commandOrRule));
+  });
+
+  it('configures Supabase Session Pooler TLS safely and classifies DB/Firebase diagnostic errors without leaking secrets', () => {
+    // 1. Supabase Session Pooler with ?sslmode=require, ?ssl=true, or ?sslmode=verify-full strips conflicting params
+    const supabaseRequire = buildPostgresPoolConfig({
+      DATABASE_URL:
+        'postgresql://postgres.projref:supersecret@aws-0-ap-northeast-1.pooler.supabase.com:5432/postgres?sslmode=require&ssl=true',
+      VERCEL: '1',
+    });
+    assert.equal(supabaseRequire.max, 5);
+    assert.deepEqual(supabaseRequire.ssl, { rejectUnauthorized: false });
+    assert.ok(!String(supabaseRequire.connectionString ?? '').includes('sslmode='));
+    assert.ok(!String(supabaseRequire.connectionString ?? '').includes('ssl='));
+
+    const supabaseVerifyFull = buildPostgresPoolConfig({
+      DATABASE_URL:
+        'postgresql://postgres.projref:supersecret@aws-0-ap-northeast-1.pooler.supabase.com:5432/postgres?sslmode=verify-full&sslrootcert=/tmp/ca.crt',
+      VERCEL: '1',
+    });
+    assert.deepEqual(supabaseVerifyFull.ssl, { rejectUnauthorized: false });
+    assert.ok(!String(supabaseVerifyFull.connectionString ?? '').includes('sslmode='));
+    assert.ok(!String(supabaseVerifyFull.connectionString ?? '').includes('sslrootcert='));
+
+    // Explicit DATABASE_SSL_REJECT_UNAUTHORIZED=false overrides verify-full on any host
+    const explicitDisableVerify = buildPostgresPoolConfig({
+      DATABASE_URL:
+        'postgresql://user:pass@ep-cool-db.us-east-2.aws.neon.tech/socdb?sslmode=verify-full&ssl=true',
+      DATABASE_SSL_REJECT_UNAUTHORIZED: 'false',
+      VERCEL: '1',
+    });
+    assert.deepEqual(explicitDisableVerify.ssl, { rejectUnauthorized: false });
+    assert.ok(!String(explicitDisableVerify.connectionString ?? '').includes('sslmode='));
+    assert.ok(!String(explicitDisableVerify.connectionString ?? '').includes('ssl='));
+
+    // Explicit DATABASE_SSL_CA still enforces strict CA verification on Supabase pooler when provided
+    const supabaseWithCa = buildPostgresPoolConfig({
+      DATABASE_URL:
+        'postgresql://postgres.projref:supersecret@aws-0-ap-northeast-1.pooler.supabase.com:5432/postgres?sslmode=require',
+      DATABASE_SSL_CA: '-----BEGIN CERTIFICATE-----\\nTESTCA\\n-----END CERTIFICATE-----',
+      VERCEL: '1',
+    });
+    assert.deepEqual(supabaseWithCa.ssl, {
+      rejectUnauthorized: true,
+      ca: '-----BEGIN CERTIFICATE-----\nTESTCA\n-----END CERTIFICATE-----',
+    });
+
+    // Malformed-URL fallback (unescaped brackets/at-signs in password) still strips sslmode & applies pooler SSL
+    const fallbackPooler = buildPostgresPoolConfig({
+      DATABASE_URL:
+        'postgresql://postgres.projref:p@ss[word]@aws-0-ap-northeast-1.pooler.supabase.com:5432/postgres?sslmode=require&application_name=soc',
+      DATABASE_SSL_REJECT_UNAUTHORIZED: 'false',
+      VERCEL: '1',
+    });
+    assert.deepEqual(fallbackPooler.ssl, { rejectUnauthorized: false });
+    assert.ok(!String(fallbackPooler.connectionString ?? '').includes('sslmode='));
+    assert.ok(String(fallbackPooler.connectionString ?? '').includes('application_name=soc'));
+
+    // 2. Structured server error diagnostics classify DB & Firebase failures cleanly without leaking secrets
+    const tlsWrapped = new Error('Database operation failed', {
+      cause: Object.assign(new Error('self-signed certificate in certificate chain'), {
+        code: 'SELF_SIGNED_CERT_IN_CHAIN',
+      }),
+    });
+    const tlsDiag = classifyServerError(tlsWrapped);
+    assert.equal(tlsDiag.code, 'DB_TLS_ERROR');
+    assert.equal(tlsDiag.httpStatus, 500);
+
+    const authWrapped = new Error('Database operation failed', {
+      cause: Object.assign(new Error('password authentication failed for user "postgres.secret"'), {
+        code: '28P01',
+      }),
+    });
+    const authDiag = classifyServerError(authWrapped);
+    assert.equal(authDiag.code, 'DB_AUTH_FAILED');
+    assert.ok(!authDiag.clientMessage.includes('postgres.secret'));
+
+    const supavisorAuth = new Error('Database operation failed', {
+      cause: Object.assign(new Error('Tenant or user not found'), { code: 'XX000' }),
+    });
+    assert.equal(classifyServerError(supavisorAuth).code, 'DB_AUTH_FAILED');
+
+    const schemaWrapped = new Error('Database operation failed', {
+      cause: Object.assign(new Error('relation "users" does not exist'), { code: '42P01' }),
+    });
+    assert.equal(classifyServerError(schemaWrapped).code, 'DB_SCHEMA_MISSING');
+
+    const fbCredWrapped = new TokenVerificationError(
+      'CONFIG_ERROR',
+      'FIREBASE_SERVICE_ACCOUNT_JSON is not valid JSON.'
+    );
+    assert.equal(classifyServerError(fbCredWrapped).code, 'FIREBASE_CREDENTIAL_ERROR');
+
+    const fbIamErr = Object.assign(new Error('invalid_grant: Invalid JWT Signature'), {
+      code: 'app/invalid-credential',
+    });
+    assert.equal(classifyServerError(fbIamErr).code, 'FIREBASE_CREDENTIAL_ERROR');
   });
 });

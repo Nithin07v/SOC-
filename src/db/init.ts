@@ -1,8 +1,9 @@
-import 'dotenv/config';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Pool } from 'pg';
 import { buildPostgresPoolConfig, createPool } from './index.ts';
+
+declare const __VERCEL_SERVERLESS_BUNDLE__: boolean;
 
 /**
  * Idempotent PostgreSQL schema initialization script matching src/db/schema.ts.
@@ -117,12 +118,18 @@ const SCHEMA_DDL_STATEMENTS: readonly string[] = [
  */
 export function isUndefinedSchemaError(error: unknown): boolean {
   let cursor: unknown = error;
-  for (let depth = 0; depth < 6 && cursor && typeof cursor === 'object'; depth++) {
-    const code = (cursor as { code?: unknown }).code;
-    if (code === '42P01' || code === '42703') {
+  for (let depth = 0; depth < 8 && cursor && typeof cursor === 'object'; depth++) {
+    const rec = cursor as { code?: unknown; message?: unknown; cause?: unknown };
+    if (rec.code === '42P01' || rec.code === '42703') {
       return true;
     }
-    cursor = (cursor as { cause?: unknown }).cause;
+    if (
+      typeof rec.message === 'string' &&
+      /relation ".*" does not exist|column ".*" does not exist/i.test(rec.message)
+    ) {
+      return true;
+    }
+    cursor = rec.cause;
   }
   return false;
 }
@@ -198,17 +205,20 @@ export async function initDatabaseSchema(): Promise<void> {
   }
 }
 
-const __filename = fileURLToPath(import.meta.url);
-const isDirectRun =
-  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename);
+if (typeof __VERCEL_SERVERLESS_BUNDLE__ === 'undefined' && !process.env.VERCEL) {
+  const __filename = fileURLToPath(import.meta.url);
+  const isDirectRun =
+    Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(__filename);
 
-if (isDirectRun) {
-  initDatabaseSchema()
-    .then(() => {
-      console.log('[SOC DB Init] PostgreSQL schema verified and ready.');
-    })
-    .catch((err) => {
-      console.error('[SOC DB Init] Failed to initialize PostgreSQL schema:', err);
-      process.exit(1);
-    });
+  if (isDirectRun) {
+    import('dotenv/config')
+      .then(() => initDatabaseSchema())
+      .then(() => {
+        console.log('[SOC DB Init] PostgreSQL schema verified and ready.');
+      })
+      .catch((err) => {
+        console.error('[SOC DB Init] Failed to initialize PostgreSQL schema:', err);
+        process.exit(1);
+      });
+  }
 }

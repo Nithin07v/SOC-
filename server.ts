@@ -79,9 +79,7 @@ import {
   recordGeminiUsage,
 } from './server/quotaStore.ts';
 import { attachDeterministicRemediationTemplates } from './server/remediationTemplates.ts';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+import { classifyServerError, logStructuredServerError } from './server/errorDiagnostics.ts';
 
 const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 const MAX_HEADERS_LENGTH = 120_000;
@@ -719,9 +717,12 @@ export function createApiApp(options?: {
   });
 
   function sendInternalError(res: Response, context: string, err: unknown): void {
-    console.error(`[SOC API Error] ${context}:`, err);
+    const diagnostic = logStructuredServerError(context, err);
     if (!res.headersSent) {
-      res.status(500).json({ error: 'Internal server error. Please try again later.' });
+      res.status(diagnostic.httpStatus).json({
+        error: diagnostic.clientMessage,
+        code: diagnostic.code,
+      });
     }
   }
 
@@ -747,12 +748,24 @@ export function createApiApp(options?: {
       return true;
     } catch (err: unknown) {
       if (err instanceof TokenVerificationError) {
-        const status = err.code === 'CONFIG_ERROR' ? 500 : 401;
-        res.status(status).json({ error: err.message, code: err.code });
+        if (err.code === 'CONFIG_ERROR') {
+          logStructuredServerError(`${req.method} ${req.path} (verifyBearerToken)`, err);
+          res.status(500).json({
+            error: err.message,
+            code: 'CONFIG_ERROR',
+            diagnosticCode: 'FIREBASE_CREDENTIAL_ERROR',
+          });
+          return false;
+        }
+        res.status(401).json({ error: err.message, code: err.code });
         return false;
       }
       if (err instanceof Error && err.name === 'DatabaseOperationError') {
-        sendInternalError(res, 'verifyBearerToken', err);
+        sendInternalError(res, `${req.method} ${req.path} (verifyBearerToken)`, err);
+        return false;
+      }
+      if (classifyServerError(err).code === 'FIREBASE_CREDENTIAL_ERROR') {
+        sendInternalError(res, `${req.method} ${req.path} (verifyBearerToken)`, err);
         return false;
       }
       res.status(401).json({ error: 'Invalid or expired Firebase ID token.' });
@@ -2084,9 +2097,10 @@ async function startServer() {
   const localApp = createApiApp();
   const port = Number(process.env.PORT) || 3000;
   const isProd = process.env.NODE_ENV === 'production';
+  const serverDir = path.dirname(fileURLToPath(import.meta.url));
 
   if (isProd) {
-    const distDir = path.resolve(__dirname, 'dist');
+    const distDir = path.resolve(serverDir, 'dist');
     localApp.use(express.static(distDir));
     localApp.get('*', (_req: Request, res: Response) => {
       const indexFile = path.join(distDir, 'index.html');
@@ -2111,8 +2125,9 @@ async function startServer() {
 }
 
 if (typeof __VERCEL_SERVERLESS_BUNDLE__ === 'undefined' && !process.env.VERCEL) {
+  const entryFilename = fileURLToPath(import.meta.url);
   const isMainModule =
-    Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(__filename);
+    Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(entryFilename);
   if (isMainModule) {
     startServer().catch((err) => {
       console.error('Failed to start server:', err);
