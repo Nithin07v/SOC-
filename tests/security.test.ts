@@ -1500,7 +1500,9 @@ describe('SOC Copilot Security, PostgreSQL Persistence & PowerShell Injection Re
     };
     assert.ok(vercelConfig.functions?.['api/index.mjs']);
     assert.ok(
-      vercelConfig.rewrites.some((r) => r.source === '/api/(.*)' && r.destination === '/api/index')
+      vercelConfig.rewrites.some(
+        (r) => r.source === '/api/(.*)' && r.destination === '/api/index?__path=$1'
+      )
     );
     assert.ok(vercelConfig.rewrites.some((r) => r.destination === '/index.html'));
     const headerMap = new Map(
@@ -1511,7 +1513,27 @@ describe('SOC Copilot Security, PostgreSQL Persistence & PowerShell Injection Re
     assert.equal(headerMap.get('Referrer-Policy'), 'no-referrer');
     assert.ok(headerMap.get('Permissions-Policy')?.includes('camera=()'));
 
-    // 8. Verify compiled Vercel serverless ESM bundle (api/index.mjs) contains no vite dev import and loads cleanly
+    // 8. Verify Vercel rewritten /api/index?__path=... restores original /api/* route & returns JSON 404 on unknown API routes
+    const rewrittenStatusRes = await fetch(`${baseUrl}/api/index?__path=auth/status`);
+    assert.equal(rewrittenStatusRes.status, 200);
+    const rewrittenStatusJson = (await rewrittenStatusRes.json()) as { firebaseProjectId?: string };
+    assert.equal(rewrittenStatusJson.firebaseProjectId, 'basic-park-0q7xb');
+
+    const rewrittenSyncRes = await fetch(`${baseUrl}/api/index?__path=auth/sync`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(rewrittenSyncRes.status, 401);
+    const rewrittenSyncJson = (await rewrittenSyncRes.json()) as { error?: string };
+    assert.ok(rewrittenSyncJson.error?.includes('Authentication required'));
+
+    const unknownApiRes = await fetch(`${baseUrl}/api/does-not-exist`);
+    assert.equal(unknownApiRes.status, 404);
+    const unknownApiJson = (await unknownApiRes.json()) as { code?: string };
+    assert.equal(unknownApiJson.code, 'NOT_FOUND');
+
+    // 9. Verify compiled Vercel serverless ESM bundle (api/index.mjs) contains no vite dev import and loads cleanly
     if (fs.existsSync('api/index.mjs')) {
       const bundleSrc = fs.readFileSync('api/index.mjs', 'utf8');
       assert.ok(

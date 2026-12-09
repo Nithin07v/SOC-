@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { and, desc, eq, gte, inArray, lt } from 'drizzle-orm';
 import { getDb } from '../src/db/index.ts';
+import { ensureSchemaReadyOnDemand, isUndefinedSchemaError } from '../src/db/init.ts';
 import {
   analystNotes,
   auditLogs,
@@ -80,6 +81,18 @@ function wrapDbError(context: string, error: unknown): never {
   throw new DatabaseOperationError('Database operation failed. Please try again later.', {
     cause: error,
   });
+}
+
+async function withAutoSchemaInit<T>(operation: () => Promise<T>): Promise<T> {
+  try {
+    return await operation();
+  } catch (error) {
+    if (isUndefinedSchemaError(error)) {
+      await ensureSchemaReadyOnDemand();
+      return await operation();
+    }
+    throw error;
+  }
 }
 
 function getEnvAdminEmail(): string {
@@ -192,40 +205,42 @@ export async function ensureOrganization(
   context?: OrganizationContext
 ): Promise<DbOrgRow> {
   try {
-    const db = getDb();
-    const initialContext = context
-      ? {
-          companyDomain: context.companyDomain,
-          targetDepartment: context.targetDepartment,
-          vipExecutives: context.vipExecutives.map((v) => ({ ...v })),
-        }
-      : {
-          ...DEFAULT_ORGANIZATION_CONTEXT,
-          vipExecutives: DEFAULT_ORGANIZATION_CONTEXT.vipExecutives.map((v) => ({ ...v })),
-        };
+    return await withAutoSchemaInit(async () => {
+      const db = getDb();
+      const initialContext = context
+        ? {
+            companyDomain: context.companyDomain,
+            targetDepartment: context.targetDepartment,
+            vipExecutives: context.vipExecutives.map((v) => ({ ...v })),
+          }
+        : {
+            ...DEFAULT_ORGANIZATION_CONTEXT,
+            vipExecutives: DEFAULT_ORGANIZATION_CONTEXT.vipExecutives.map((v) => ({ ...v })),
+          };
 
-    await db
-      .insert(organizations)
-      .values({
-        id: orgId,
-        name,
-        companyDomain: initialContext.companyDomain,
-        targetDepartment: initialContext.targetDepartment,
-        vipExecutives: initialContext.vipExecutives,
-        bootstrapLocked: false,
-      })
-      .onConflictDoNothing({ target: organizations.id });
+      await db
+        .insert(organizations)
+        .values({
+          id: orgId,
+          name,
+          companyDomain: initialContext.companyDomain,
+          targetDepartment: initialContext.targetDepartment,
+          vipExecutives: initialContext.vipExecutives,
+          bootstrapLocked: false,
+        })
+        .onConflictDoNothing({ target: organizations.id });
 
-    const [existing] = await db
-      .select()
-      .from(organizations)
-      .where(eq(organizations.id, orgId))
-      .limit(1);
+      const [existing] = await db
+        .select()
+        .from(organizations)
+        .where(eq(organizations.id, orgId))
+        .limit(1);
 
-    if (!existing) {
-      throw new Error(`Organization "${orgId}" could not be initialized.`);
-    }
-    return existing;
+      if (!existing) {
+        throw new Error(`Organization "${orgId}" could not be initialized.`);
+      }
+      return existing;
+    });
   } catch (error) {
     wrapDbError('ensureOrganization', error);
   }
@@ -305,15 +320,17 @@ export async function getAuditLogForCase(orgId: string, caseId: string): Promise
 
 export async function isTokenRevoked(rawToken: string): Promise<boolean> {
   try {
-    const db = getDb();
-    const nowSec = Math.floor(Date.now() / 1000);
-    const tokenHash = hashToken(rawToken);
-    const [row] = await db
-      .select({ tokenHash: revokedTokens.tokenHash })
-      .from(revokedTokens)
-      .where(and(eq(revokedTokens.tokenHash, tokenHash), gte(revokedTokens.expiresAtSec, nowSec)))
-      .limit(1);
-    return Boolean(row);
+    return await withAutoSchemaInit(async () => {
+      const db = getDb();
+      const nowSec = Math.floor(Date.now() / 1000);
+      const tokenHash = hashToken(rawToken);
+      const [row] = await db
+        .select({ tokenHash: revokedTokens.tokenHash })
+        .from(revokedTokens)
+        .where(and(eq(revokedTokens.tokenHash, tokenHash), gte(revokedTokens.expiresAtSec, nowSec)))
+        .limit(1);
+      return Boolean(row);
+    });
   } catch (error) {
     wrapDbError('isTokenRevoked', error);
   }

@@ -507,6 +507,18 @@ export async function verifyFirebaseIdToken(
         'Firebase session has been revoked or disabled. Please sign in again.'
       );
     }
+    if (
+      code === 'app/invalid-credential' ||
+      code === 'auth/invalid-credential' ||
+      code === 'auth/insufficient-permission'
+    ) {
+      console.error(`[Firebase Admin] Credential/IAM error during verifyIdToken (${code}).`);
+      throw new TokenVerificationError(
+        'CONFIG_ERROR',
+        'Firebase Admin SDK credentials are invalid or lack permission to verify sessions. Check FIREBASE_SERVICE_ACCOUNT_JSON.'
+      );
+    }
+    console.error(`[Firebase Admin] verifyIdToken rejected token (${code || 'unknown'}).`);
     throw new TokenVerificationError(
       'INVALID',
       'Invalid Firebase ID token. Authentication rejected.'

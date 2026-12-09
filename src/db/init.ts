@@ -2,7 +2,7 @@ import 'dotenv/config';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Pool } from 'pg';
-import { buildPostgresPoolConfig } from './index.ts';
+import { buildPostgresPoolConfig, createPool } from './index.ts';
 
 /**
  * Idempotent PostgreSQL schema initialization script matching src/db/schema.ts.
@@ -111,14 +111,75 @@ const SCHEMA_DDL_STATEMENTS: readonly string[] = [
   );`,
 ];
 
+/**
+ * Detects PostgreSQL undefined_table (42P01) or undefined_column (42703) errors
+ * wrapped inside DrizzleQueryError / cause chains.
+ */
+export function isUndefinedSchemaError(error: unknown): boolean {
+  let cursor: unknown = error;
+  for (let depth = 0; depth < 6 && cursor && typeof cursor === 'object'; depth++) {
+    const code = (cursor as { code?: unknown }).code;
+    if (code === '42P01' || code === '42703') {
+      return true;
+    }
+    cursor = (cursor as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
+let inFlightSchemaInit: Promise<void> | null = null;
+
+/**
+ * Lazily runs idempotent CREATE TABLE IF NOT EXISTS / ADD COLUMN IF NOT EXISTS
+ * statements on the active connection pool ONLY when a runtime query encounters a
+ * missing table/column on a freshly provisioned database (e.g., new Vercel/Supabase/Neon DB).
+ */
+export async function ensureSchemaReadyOnDemand(): Promise<void> {
+  if (inFlightSchemaInit) {
+    return inFlightSchemaInit;
+  }
+
+  inFlightSchemaInit = (async () => {
+    const pool = createPool();
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      for (const statement of SCHEMA_DDL_STATEMENTS) {
+        await client.query(statement);
+      }
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  })();
+
+  try {
+    await inFlightSchemaInit;
+  } finally {
+    inFlightSchemaInit = null;
+  }
+}
+
 export async function initDatabaseSchema(): Promise<void> {
-  const migrationEnv = process.env.DATABASE_URL
-    ? process.env
-    : {
-        ...process.env,
-        SQL_USER: process.env.SQL_ADMIN_USER || process.env.SQL_USER,
-        SQL_PASSWORD: process.env.SQL_ADMIN_PASSWORD || process.env.SQL_PASSWORD,
-      };
+  const hasCloudSqlSocket =
+    !process.env.VERCEL &&
+    process.env.DATABASE_PREFER_URL !== 'true' &&
+    Boolean(
+      process.env.SQL_HOST?.trim().startsWith('/app/cloudsql/') ||
+        process.env.SQL_HOST?.trim().startsWith('/cloudsql/')
+    );
+
+  const migrationEnv =
+    process.env.DATABASE_URL && !hasCloudSqlSocket
+      ? process.env
+      : {
+          ...process.env,
+          SQL_USER: process.env.SQL_ADMIN_USER || process.env.SQL_USER,
+          SQL_PASSWORD: process.env.SQL_ADMIN_PASSWORD || process.env.SQL_PASSWORD,
+        };
 
   const pool = new Pool(buildPostgresPoolConfig(migrationEnv));
   const client = await pool.connect();

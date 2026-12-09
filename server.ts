@@ -669,6 +669,40 @@ export function createApiApp(options?: {
   const app = express();
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
+
+  // Restore original /api/<subpath> when Vercel rewrites /api/(.*) -> /api/index?__path=$1
+  app.use((req: Request, _res: Response, next: NextFunction) => {
+    const rawUrl = req.url || '/';
+    const qIndex = rawUrl.indexOf('?');
+    const pathname = qIndex === -1 ? rawUrl : rawUrl.slice(0, qIndex);
+    if (pathname === '/api/index' || pathname === '/api/index.mjs') {
+      const params = new URLSearchParams(qIndex === -1 ? '' : rawUrl.slice(qIndex + 1));
+      const rewrittenPath = params.get('__path');
+      if (rewrittenPath) {
+        params.delete('__path');
+        const normalizedSubpath = rewrittenPath.replace(/^\/+/, '');
+        const remainingQuery = params.toString();
+        req.url = `/api/${normalizedSubpath}${remainingQuery ? `?${remainingQuery}` : ''}`;
+      } else {
+        const headerPath =
+          (typeof req.headers['x-vercel-original-path'] === 'string'
+            ? req.headers['x-vercel-original-path']
+            : typeof req.headers['x-invoke-path'] === 'string'
+              ? req.headers['x-invoke-path']
+              : '') || '';
+        if (
+          headerPath.startsWith('/api/') &&
+          headerPath !== '/api/index' &&
+          headerPath !== '/api/index.mjs'
+        ) {
+          const remainingQuery = params.toString();
+          req.url = `${headerPath}${remainingQuery ? `?${remainingQuery}` : ''}`;
+        }
+      }
+    }
+    next();
+  });
+
   app.use(express.json({ limit: '4mb' }));
   app.use(express.urlencoded({ extended: false, limit: '4mb' }));
 
@@ -2000,8 +2034,16 @@ ${compactedQrBlock}
   }
 });
 
-  // Return structured JSON for oversized (>4 MB) or malformed JSON request bodies
-  app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+  // Ensure unmatched /api/* routes always return structured JSON (never HTML)
+  app.use('/api', (req: Request, res: Response) => {
+    res.status(404).json({
+      error: `API endpoint not found: ${req.method} ${req.originalUrl || req.url}`,
+      code: 'NOT_FOUND',
+    });
+  });
+
+  // Return structured JSON for oversized (>4 MB), malformed JSON, or unexpected API errors
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
     if (res.headersSent) {
       next(err);
       return;
@@ -2020,6 +2062,10 @@ ${compactedQrBlock}
         error: 'Malformed JSON request payload.',
         code: 'INVALID_JSON',
       });
+      return;
+    }
+    if (req.path.startsWith('/api')) {
+      sendInternalError(res, `${req.method} ${req.path}`, err);
       return;
     }
     next(err);

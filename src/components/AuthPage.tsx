@@ -169,11 +169,16 @@ export function AuthPage({
       }),
     });
 
-    const data = (await response.json().catch(() => ({}))) as {
-      user?: AuthUser;
-      error?: string;
-      code?: string;
-    };
+    const rawText = await response.text();
+    let data: { user?: AuthUser; error?: string; code?: string } = {};
+    if (rawText) {
+      try {
+        data = JSON.parse(rawText) as { user?: AuthUser; error?: string; code?: string };
+      } catch {
+        data = {};
+      }
+    }
+
     if (!response.ok || !data.user) {
       if (data.code === 'CONFIG_ERROR') {
         setConfigError(
@@ -185,7 +190,10 @@ export function AuthPage({
         setAuthStatus((prev) => ({ ...prev, needsAdminBootstrap: false }));
         setMode('login');
       }
-      throw new Error(data.error || 'Failed to synchronize RBAC profile with server.');
+      const fallbackMessage =
+        data.error ||
+        `Failed to synchronize RBAC profile with server (HTTP ${response.status}). Check server deployment logs and database configuration.`;
+      throw new Error(fallbackMessage);
     }
 
     setConfigError(null);
