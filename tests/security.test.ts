@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import { after, afterEach, beforeEach, describe, it } from 'node:test';
 import { eq } from 'drizzle-orm';
-import vercelApp from '../api/index.ts';
+import vercelApp from '../server/vercelEntry.ts';
 import { callGeminiWithBackoff, createApiApp } from '../server.ts';
 import {
   bootstrapFirstAdminWithFirebase,
@@ -1386,7 +1386,7 @@ describe('SOC Copilot Security, PostgreSQL Persistence & PowerShell Injection Re
   it('enforces Vercel serverless readiness: 4 MB payload cap, security headers, DATABASE_URL pool config, Base64 URL-safe credentials, and idempotent DB init', async () => {
     const baseUrl = activeHandle!.baseUrl;
 
-    // 1. Express serverless entry point (api/index.ts) cleanly exports Express handler function
+    // 1. Express serverless entry point (server/vercelEntry.ts -> bundled to api/index.mjs) cleanly exports Express handler function
     assert.equal(typeof vercelApp, 'function');
 
     // 2. Security headers on API responses (and no X-Powered-By leakage)
@@ -1492,11 +1492,13 @@ describe('SOC Copilot Security, PostgreSQL Persistence & PowerShell Injection Re
     // 6. Idempotent PostgreSQL schema init script succeeds cleanly without losing existing data
     await initDatabaseSchema();
 
-    // 7. Verify vercel.json rewrites & strict security headers
+    // 7. Verify vercel.json rewrites, api/index.mjs function config & strict security headers
     const vercelConfig = JSON.parse(fs.readFileSync('vercel.json', 'utf8')) as {
+      functions?: Record<string, { maxDuration?: number }>;
       rewrites: Array<{ source: string; destination: string }>;
       headers: Array<{ source: string; headers: Array<{ key: string; value: string }> }>;
     };
+    assert.ok(vercelConfig.functions?.['api/index.mjs']);
     assert.ok(
       vercelConfig.rewrites.some((r) => r.source === '/api/(.*)' && r.destination === '/api/index')
     );
@@ -1508,6 +1510,21 @@ describe('SOC Copilot Security, PostgreSQL Persistence & PowerShell Injection Re
     assert.equal(headerMap.get('X-Frame-Options'), 'DENY');
     assert.equal(headerMap.get('Referrer-Policy'), 'no-referrer');
     assert.ok(headerMap.get('Permissions-Policy')?.includes('camera=()'));
+
+    // 8. Verify compiled Vercel serverless ESM bundle (api/index.mjs) contains no vite dev import and loads cleanly
+    if (fs.existsSync('api/index.mjs')) {
+      const bundleSrc = fs.readFileSync('api/index.mjs', 'utf8');
+      assert.ok(
+        !bundleSrc.includes('import("vite")') && !bundleSrc.includes("import('vite')"),
+        'api/index.mjs must not reference vite dev server'
+      );
+      assert.ok(
+        !fs.existsSync('api/index.ts'),
+        'api/index.ts must not coexist with api/index.mjs in api/'
+      );
+      const loaded = (await import('../api/index.mjs')) as { default?: unknown };
+      assert.equal(typeof loaded.default, 'function');
+    }
   });
 
   it('deterministically parses .eml headers, Received chains, MIME attachment SHA-256 hashes, SPF/DKIM/DMARC policies, and enforces SPF-only & DMARC-PASS BEC invariants', () => {

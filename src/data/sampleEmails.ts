@@ -1,4 +1,4 @@
-import type { OrganizationContext, SampleEmailPreset } from '../types/triage';
+import type { OrganizationContext, SampleEmailPreset } from '../types/triage.ts';
 
 export const DEFAULT_ORGANIZATION_CONTEXT: OrganizationContext = {
   companyDomain: 'acmecorp.com',

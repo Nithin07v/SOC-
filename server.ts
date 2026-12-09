@@ -2028,9 +2028,11 @@ ${compactedQrBlock}
   return app;
 }
 
-// Export a clean Express instance for Vercel Serverless Functions (api/index.ts)
+// Export a clean Express instance for Vercel Serverless Functions (bundled into api/index.mjs)
 export const app = createApiApp();
 export default app;
+
+declare const __VERCEL_SERVERLESS_BUNDLE__: boolean;
 
 async function startServer() {
   const localApp = createApiApp();
@@ -2048,7 +2050,7 @@ async function startServer() {
         res.status(404).send('Build output not found. Run npm run build first.');
       }
     });
-  } else {
+  } else if (typeof __VERCEL_SERVERLESS_BUNDLE__ === 'undefined') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -2062,12 +2064,13 @@ async function startServer() {
   });
 }
 
-const isMainModule =
-  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename);
-
-if (isMainModule && !process.env.VERCEL) {
-  startServer().catch((err) => {
-    console.error('Failed to start server:', err);
-    process.exit(1);
-  });
+if (typeof __VERCEL_SERVERLESS_BUNDLE__ === 'undefined' && !process.env.VERCEL) {
+  const isMainModule =
+    Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(__filename);
+  if (isMainModule) {
+    startServer().catch((err) => {
+      console.error('Failed to start server:', err);
+      process.exit(1);
+    });
+  }
 }
